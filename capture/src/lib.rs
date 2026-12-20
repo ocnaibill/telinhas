@@ -293,6 +293,13 @@ pub fn foreground_process() -> Option<String> {
     imp::foreground_process()
 }
 
+/// Whether a program has the screen in exclusive full screen (Direct3D), as
+/// Windows tells notification senders. While it does, Windows sends neither
+/// Graphics Capture nor desktop duplication anything of it.
+pub fn exclusive_full_screen() -> bool {
+    imp::exclusive_full_screen()
+}
+
 /// Makes pixel sizes real instead of scaled. Call once, early.
 pub fn init_dpi_awareness() {
     imp::init_dpi_awareness();

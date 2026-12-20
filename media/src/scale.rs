@@ -6,7 +6,9 @@ use crate::picture::Picture;
 
 /// Averages `src` (`sw` x `sh`) down into `dst` (`dw` x `dh`), as tightly
 /// packed BGRA. Every source pixel falls into exactly one destination pixel,
-/// so it costs one pass over the source.
+/// so it costs one pass over the source. The rows are split across the CPU's
+/// cores: on one, copying and shrinking took about 37 ms a picture in a real
+/// broadcast, which alone held 60 fps down to about 25.
 pub(crate) fn downscale(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, dst: &mut Vec<u8>) {
     debug_assert!(dw > 0 && dh > 0 && dw <= sw && dh <= sh);
     debug_assert_eq!(src.len(), sw * sh * 4);
@@ -17,14 +19,49 @@ pub(crate) fn downscale(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, 
         xcount[dx] += 1;
     }
     dst.clear();
-    dst.reserve(dw * dh * 4);
+    dst.resize(dw * dh * 4, 0);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(dh);
+    let rows_each = dh.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (part, out) in dst.chunks_mut(rows_each * dw * 4).enumerate() {
+            let (xmap, xcount) = (&xmap, &xcount);
+            scope.spawn(move || {
+                let first = part * rows_each;
+                rows(src, sw, sh, dw, dh, first, xmap, xcount, out);
+            });
+        }
+    });
+}
+
+/// Fills `out` with the destination rows from `first` on, as many as it holds.
+#[allow(clippy::too_many_arguments)]
+fn rows(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    first: usize,
+    xmap: &[usize],
+    xcount: &[u32],
+    out: &mut [u8],
+) {
     let mut sums = vec![0u32; dw * 4];
-    let mut row = 0usize;
-    for dy in 0..dh {
+    for (i, line_out) in out.chunks_mut(dw * 4).enumerate() {
+        let dy = first + i;
+        // The source rows of destination row `dy`: from where row `dy - 1`
+        // ended to where this one ends.
+        let start = if dy == 0 {
+            0
+        } else {
+            (dy * sh).div_ceil(dh).min(sh)
+        };
         let end = ((dy + 1) * sh).div_ceil(dh).min(sh);
-        let start = row;
         sums.fill(0);
-        while row < end {
+        for row in start..end {
             let line = &src[row * sw * 4..][..sw * 4];
             for (x, px) in line.as_chunks::<4>().0.iter().enumerate() {
                 let at = xmap[x] * 4;
@@ -33,13 +70,12 @@ pub(crate) fn downscale(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, 
                 sums[at + 2] += u32::from(px[2]);
                 sums[at + 3] += u32::from(px[3]);
             }
-            row += 1;
         }
-        let rows = (row - start).max(1) as u32;
+        let count_rows = (end - start).max(1) as u32;
         for (dx, count) in xcount.iter().enumerate() {
-            let n = (count * rows).max(1);
+            let n = (count * count_rows).max(1);
             for c in 0..4 {
-                dst.push((sums[dx * 4 + c] / n) as u8);
+                line_out[dx * 4 + c] = (sums[dx * 4 + c] / n) as u8;
             }
         }
     }
@@ -167,6 +203,24 @@ mod tests {
         downscale(&src, 1920, 1080, 1280, 720, &mut dst);
         assert_eq!(dst.len(), 1280 * 720 * 4);
         assert!(dst.iter().all(|&v| v == 7));
+    }
+
+    #[test]
+    fn a_gradient_comes_out_the_same_whatever_the_rows_per_thread() {
+        // Each destination pixel must be the mean of its own block, however
+        // the rows were split: compare with a single-threaded reference.
+        let (sw, sh, dw, dh) = (97usize, 61usize, 40usize, 23usize);
+        let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let mut dst = Vec::new();
+        downscale(&src, sw, sh, dw, dh, &mut dst);
+        let xmap: Vec<usize> = (0..sw).map(|x| x * dw / sw).collect();
+        let mut xcount = vec![0u32; dw];
+        for &dx in &xmap {
+            xcount[dx] += 1;
+        }
+        let mut reference = vec![0u8; dw * dh * 4];
+        rows(&src, sw, sh, dw, dh, 0, &xmap, &xcount, &mut reference);
+        assert_eq!(dst, reference);
     }
 
     #[test]

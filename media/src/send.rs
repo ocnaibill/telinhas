@@ -458,6 +458,10 @@ fn run(
     let mut tick = 0u64;
     let mut picture = Vec::new();
     let mut scaled = Vec::new();
+    // The capture's picture last taken, by its count: a picture already
+    // taken (and shrunk) is encoded again as it is, without copying it again.
+    let mut taken: Option<u64> = None;
+    let (mut source_w, mut source_h) = (0u32, 0u32);
     let (mut window, mut window_frames, mut window_bytes) = (Instant::now(), 0u32, 0usize);
     let mut window_delivered = 0u64;
     let mut watchdog = Watchdog::new(frames.delivered());
@@ -478,9 +482,14 @@ fn run(
         }
 
         let captured_at = Instant::now();
-        let (source_w, source_h) = frames.fill(tick, &mut picture);
+        let delivered = frames.delivered();
+        let fresh = matches!(frames, Frames::Synthetic { .. }) || taken != Some(delivered);
+        if fresh {
+            taken = Some(delivered);
+            (source_w, source_h) = frames.fill(tick, &mut picture);
+        }
         let (w, h) = target_size(source_w, source_h, spec.max_height);
-        if (w, h) != (source_w, source_h) {
+        if fresh && (w, h) != (source_w, source_h) {
             downscale(
                 &picture,
                 source_w as usize,
@@ -625,7 +634,7 @@ impl Hitches {
         if slow {
             if self.streak == 0 || self.streak.is_multiple_of(10) {
                 crate::log::line(&format!(
-                    "envio: travada, {:.0} de {} fps (atrasou {} vezes; codifica {:.1} ms, cópia {:.1} ms, captura {:.0} fps), em primeiro plano: {}",
+                    "envio: travada, {:.0} de {} fps (atrasou {} vezes; codifica {:.1} ms, cópia {:.1} ms, captura {:.0} fps), em primeiro plano: {}{}",
                     sending.fps,
                     self.fps,
                     self.fell_behind,
@@ -633,6 +642,11 @@ impl Hitches {
                     sending.copy_ms,
                     sending.capture_fps,
                     capture::foreground_process().as_deref().unwrap_or("?"),
+                    if capture::exclusive_full_screen() {
+                        " (tela cheia exclusiva)"
+                    } else {
+                        ""
+                    },
                 ));
             }
             self.streak += 1;
@@ -746,6 +760,20 @@ impl Watchdog {
             // again once it is restored.
             self.problem = Some(
                 "A janela transmitida está minimizada: os outros veem a imagem parada.".to_owned(),
+            );
+            return;
+        } else if age >= self.wait && capture::exclusive_full_screen() {
+            // Restarting does not help: say what does.
+            if self.problem.is_none() {
+                crate::log::line(&format!(
+                    "captura: nada há {} s com um programa em tela cheia exclusiva ({})",
+                    age.as_secs(),
+                    capture::foreground_process().as_deref().unwrap_or("?"),
+                ));
+            }
+            self.problem = Some(
+                "O jogo está em tela cheia exclusiva e o Windows não deixa capturá-lo. Use \"janela sem bordas\" nas opções de vídeo do jogo."
+                    .to_owned(),
             );
             return;
         } else if age >= self.wait {

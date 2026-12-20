@@ -39,6 +39,9 @@ use crate::{Error, FrameRef, Options, Pacer, Result, Source};
 
 /// How long one wait for a new picture lasts, so that stopping is noticed.
 const WAIT_MS: u32 = 100;
+/// How often a lost duplication is made again (a game in exclusive full
+/// screen or the secure desktop can refuse it for a while).
+const REOPEN_EVERY_MS: u64 = 250;
 
 /// The running duplication thread. Dropping it stops the capture.
 pub(super) struct Worker {
@@ -203,7 +206,10 @@ struct Duplication {
     output: IDXGIOutput1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    /// `None` after it was lost, until it can be made again.
+    duplication: Option<IDXGIOutputDuplication>,
+    /// The last time making it again was tried.
+    retried_at: Option<Instant>,
     /// Where the output sits on the desktop.
     bounds: RECT,
     window: Option<HWND>,
@@ -227,7 +233,8 @@ impl Duplication {
             output,
             device,
             context,
-            duplication,
+            duplication: Some(duplication),
+            retried_at: None,
             bounds,
             window,
             staging: None,
@@ -251,13 +258,30 @@ impl Duplication {
     }
 
     /// Duplication is lost when the display mode changes, a game takes the
-    /// screen in exclusive full screen, or the secure desktop shows: make it
-    /// again on the same device.
+    /// screen in exclusive full screen, or the secure desktop shows. The lost
+    /// one must be released before another is made (Windows refuses a second
+    /// one meanwhile, "access denied"), and asking a lost one for pictures only
+    /// answers "invalid call". So: drop it, then try again now and then.
+    fn lose(&mut self) {
+        self.duplication = None;
+        self.retried_at = None;
+    }
+
+    /// Makes the duplication again if it is gone and it is time to try.
     fn reopen(&mut self) -> windows::core::Result<()> {
+        if self.duplication.is_some()
+            || self
+                .retried_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(REOPEN_EVERY_MS))
+        {
+            return Ok(());
+        }
+        self.retried_at = Some(Instant::now());
         if let Ok(desc) = unsafe { self.output.GetDesc() } {
             self.bounds = desc.DesktopCoordinates;
         }
-        self.duplication = unsafe { self.output.DuplicateOutput(&self.device)? };
+        self.duplication = Some(unsafe { self.output.DuplicateOutput(&self.device)? });
+        self.staging = None;
         Ok(())
     }
 
@@ -282,43 +306,42 @@ impl Duplication {
             trouble.device_lost |= lost;
         };
         while !stop.load(Ordering::Relaxed) {
+            if let Err(error) = self.reopen() {
+                let lost = self.device_lost();
+                note(&error, lost);
+                if lost {
+                    return;
+                }
+            }
+            let Some(duplication) = self.duplication.clone() else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            match unsafe {
-                self.duplication
-                    .AcquireNextFrame(WAIT_MS, &mut info, &mut resource)
-            } {
+            match unsafe { duplication.AcquireNextFrame(WAIT_MS, &mut info, &mut resource) } {
                 Ok(()) => {}
                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
-                Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
-                    if let Err(again) = self.reopen() {
-                        note(&again, self.device_lost());
-                        if self.device_lost() {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                    continue;
-                }
                 Err(error) => {
-                    let lost = self.device_lost();
-                    note(&error, lost);
-                    if lost {
+                    // Lost (or broken in any other way): start over with a new one.
+                    if error.code() != DXGI_ERROR_ACCESS_LOST {
+                        note(&error, self.device_lost());
+                    }
+                    if self.device_lost() {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    self.lose();
                     continue;
                 }
             }
-            if let Err(error) = self.deliver(&info, resource, &options, paced_out, &mut on_frame) {
-                if error.code() == DXGI_ERROR_ACCESS_LOST {
-                    let _ = unsafe { self.duplication.ReleaseFrame() };
-                    let _ = self.reopen();
-                    continue;
+            let delivered = self.deliver(&info, resource, &options, paced_out, &mut on_frame);
+            let _ = unsafe { duplication.ReleaseFrame() };
+            if let Err(error) = delivered {
+                if error.code() != DXGI_ERROR_ACCESS_LOST {
+                    note(&error, self.device_lost());
                 }
-                note(&error, self.device_lost());
+                self.lose();
             }
-            let _ = unsafe { self.duplication.ReleaseFrame() };
         }
     }
 
@@ -453,11 +476,14 @@ impl Duplication {
     }
 
     fn read_pointer_shape(&mut self, size: u32) -> windows::core::Result<()> {
+        let Some(duplication) = &self.duplication else {
+            return Ok(());
+        };
         let mut data = vec![0u8; size as usize];
         let mut required = 0u32;
         let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
         unsafe {
-            self.duplication.GetFramePointerShape(
+            duplication.GetFramePointerShape(
                 size,
                 data.as_mut_ptr() as *mut c_void,
                 &mut required,

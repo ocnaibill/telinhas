@@ -500,6 +500,10 @@ pub fn raise_thread_priority() -> std::result::Result<(), String> {
     Err("not done on this system".to_owned())
 }
 
+pub fn exclusive_full_screen() -> bool {
+    false
+}
+
 pub fn foreground_process() -> Option<String> {
     None
 }

@@ -789,6 +789,12 @@ pub fn raise_thread_priority() -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+pub fn exclusive_full_screen() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
 pub fn foreground_process() -> Option<String> {
     let window = unsafe { GetForegroundWindow() };
     if window.0.is_null() {
