@@ -490,6 +490,20 @@ pub fn process_cpu_seconds() -> Option<f64> {
     Some((user + kernel) / 100.0)
 }
 
+/// Nothing to do: the Linux schedulers do not slow a background window down.
+pub fn keep_up_in_background() -> std::result::Result<(), String> {
+    Ok(())
+}
+
+/// Raising a thread's priority needs privileges a desktop app does not have.
+pub fn raise_thread_priority() -> std::result::Result<(), String> {
+    Err("not done on this system".to_owned())
+}
+
+pub fn foreground_process() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

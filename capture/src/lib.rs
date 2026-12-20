@@ -254,6 +254,26 @@ pub fn process_cpu_seconds() -> Option<f64> {
     imp::process_cpu_seconds()
 }
 
+/// Asks the system not to slow this process down when its window is in the
+/// background or minimized, which is when a broadcast usually runs: Windows 11
+/// otherwise moves it to efficient cores at lower clocks (EcoQoS). Says why
+/// if it could not.
+pub fn keep_up_in_background() -> std::result::Result<(), String> {
+    imp::keep_up_in_background()
+}
+
+/// Raises the calling thread one step above normal, so a game at full load
+/// does not starve the capture, encoder or sound. Says why if it could not.
+pub fn raise_thread_priority() -> std::result::Result<(), String> {
+    imp::raise_thread_priority()
+}
+
+/// The program whose window is in front now, such as `TransportFever3.exe`,
+/// to tell from the log what the person was doing when the broadcast hitched.
+pub fn foreground_process() -> Option<String> {
+    imp::foreground_process()
+}
+
 /// Makes pixel sizes real instead of scaled. Call once, early.
 pub fn init_dpi_awareness() {
     imp::init_dpi_awareness();

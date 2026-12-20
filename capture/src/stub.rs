@@ -64,3 +64,17 @@ impl Drop for Session {
     /// Nothing to stop; mirrors the Windows session, which ends capture here.
     fn drop(&mut self) {}
 }
+
+/// Nothing to do on this system.
+pub fn keep_up_in_background() -> std::result::Result<(), String> {
+    Ok(())
+}
+
+/// Not done on this system.
+pub fn raise_thread_priority() -> std::result::Result<(), String> {
+    Err("not done on this system".to_owned())
+}
+
+pub fn foreground_process() -> Option<String> {
+    None
+}

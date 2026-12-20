@@ -353,6 +353,16 @@ pub(crate) fn spawn_broadcast(
     tell: Arc<dyn Fn(Event) + Send + Sync>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        // A broadcast runs while a game is in front: without this, Windows
+        // slows the app down as a background program, and the game takes the
+        // CPU the encoder needs.
+        let background = capture::keep_up_in_background();
+        let priority = capture::raise_thread_priority();
+        crate::log::line(&format!(
+            "envio: sem economia de energia em segundo plano: {}; prioridade alta: {}",
+            background.map_or_else(|e| format!("não ({e})"), |()| "sim".to_owned()),
+            priority.map_or_else(|e| format!("não ({e})"), |()| "sim".to_owned()),
+        ));
         if let Err(error) = run(spec, &out, &stop, &need_key, &targets, &stats, &*tell) {
             tell(Event::BroadcastFailed(error.to_string()));
         }
@@ -427,6 +437,7 @@ fn run(
     let mut window_delivered = 0u64;
     let mut watchdog = Watchdog::new(frames.delivered());
     let mut preview_at: Option<Instant> = None;
+    let mut hitches = Hitches::new(spec.fps);
     while !stop.load(Ordering::Relaxed) {
         watchdog.check(&mut frames);
         let wanted = pick(headroom);
@@ -536,6 +547,7 @@ fn run(
                 sending.capture_fps = (delivered - window_delivered) as f32 / elapsed;
                 window_delivered = delivered;
                 sending.fps = window_frames as f32 / elapsed;
+                hitches.second(sending);
                 sending.kbps = window_bytes as f32 * 8.0 / 1000.0 / elapsed;
                 (window, window_frames, window_bytes) = (Instant::now(), 0, 0);
             }
@@ -549,6 +561,7 @@ fn run(
             std::thread::sleep(next - now);
         } else if now - next > period * 5 {
             next = now; // fell far behind; do not try to catch up
+            hitches.fell_behind += 1;
         }
     }
     if let Frames::Capture {
@@ -559,6 +572,55 @@ fn run(
         session.stop();
     }
     Ok(())
+}
+
+/// Writes down, once per streak, the seconds in which the loop could not keep
+/// its rate, with what was in front: a hitch a viewer saw can then be matched
+/// to an Alt-Tab, a slow encoder or a slow capture.
+struct Hitches {
+    fps: u32,
+    /// Times the loop fell so far behind that it gave up catching up.
+    fell_behind: u32,
+    /// The current streak of slow seconds.
+    streak: u32,
+}
+
+impl Hitches {
+    fn new(fps: u32) -> Self {
+        Self {
+            fps,
+            fell_behind: 0,
+            streak: 0,
+        }
+    }
+
+    /// Called once a second, with that second's numbers.
+    fn second(&mut self, sending: &Sending) {
+        let slow = sending.fps < self.fps as f32 * 0.8 || self.fell_behind > 0;
+        if slow {
+            if self.streak == 0 || self.streak.is_multiple_of(10) {
+                crate::log::line(&format!(
+                    "envio: travada, {:.0} de {} fps (atrasou {} vezes; codifica {:.1} ms, cópia {:.1} ms, captura {:.0} fps), em primeiro plano: {}",
+                    sending.fps,
+                    self.fps,
+                    self.fell_behind,
+                    sending.encode_ms,
+                    sending.copy_ms,
+                    sending.capture_fps,
+                    capture::foreground_process().as_deref().unwrap_or("?"),
+                ));
+            }
+            self.streak += 1;
+        } else if self.streak > 0 {
+            crate::log::line(&format!(
+                "envio: voltou ao normal depois de {} s, em primeiro plano: {}",
+                self.streak,
+                capture::foreground_process().as_deref().unwrap_or("?"),
+            ));
+            self.streak = 0;
+        }
+        self.fell_behind = 0;
+    }
 }
 
 /// A capture that has delivered nothing for this long is started again,

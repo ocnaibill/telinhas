@@ -116,6 +116,8 @@ pub(crate) fn spawn_audio(
     tell: Arc<dyn Fn(Event) + Send + Sync>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        // Sound that waits on a busy CPU comes out choppy.
+        let _ = telinhas_capture::raise_thread_priority();
         if let Err(reason) = run_audio(input, mic, &out, &stop) {
             tell(Event::AudioFailed(reason));
         }
