@@ -60,6 +60,10 @@ pub struct AudioStats {
     pub taps: Vec<TapStats>,
     /// 20 ms frames delivered to the callback.
     pub frames_out: u64,
+    /// Audio mixers left out on their own (such as `fifine Genie.exe`): they
+    /// play again what other programs sent them, so capturing them would bring
+    /// back what was left out and double the rest.
+    pub mixers_left_out: Vec<String>,
 }
 
 /// Receives each 20 ms frame of captured audio.

@@ -101,6 +101,16 @@ pub struct Receiving {
     pub audio: AudioReceiving,
 }
 
+/// The sound I broadcast: which programs go into it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioSending {
+    /// The programs captured now, such as `TransportFever3.exe`, or `sistema`
+    /// for everything at once and `microfone`.
+    pub sources: Vec<String>,
+    /// Audio mixers left out on their own (such as `fifine Genie.exe`).
+    pub mixers_left_out: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
     /// How each connection to another person is going, by peer and whether we
@@ -108,6 +118,7 @@ pub struct Stats {
     /// when nothing arrives.
     pub links: HashMap<(PeerId, bool), LinkStatus>,
     pub sending: Option<Sending>,
+    pub audio_sending: Option<AudioSending>,
     pub viewers: HashMap<PeerId, Path>,
     pub receiving: HashMap<PeerId, Receiving>,
 }

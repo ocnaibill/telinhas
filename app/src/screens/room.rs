@@ -318,6 +318,24 @@ impl TelinhasApp {
                     .as_ref()
                     .map_or(String::new(), |p| format!("  ·  {p}"))
             ));
+            if let Some(audio) = &stats.audio_sending {
+                lines.push(format!(
+                    "  áudio: {}{}",
+                    if audio.sources.is_empty() {
+                        "nenhum programa tocando ainda".to_owned()
+                    } else {
+                        audio.sources.join(", ")
+                    },
+                    if audio.mixers_left_out.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "  ·  mixer deixado de fora (cada app vai direto): {}",
+                            audio.mixers_left_out.join(", ")
+                        )
+                    }
+                ));
+            }
             for (peer, path) in &stats.viewers {
                 let seen = path.confirmed_at.map_or("nunca".to_owned(), |at| {
                     format!("há {:.1} s", at.elapsed().as_secs_f32())

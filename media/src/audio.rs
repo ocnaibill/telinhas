@@ -18,7 +18,7 @@ use telinhas_protocol::PeerId;
 use tokio::sync::broadcast;
 
 use crate::Event;
-use crate::stats::Stats;
+use crate::stats::{AudioSending, Stats};
 
 pub const SAMPLE_RATE: u32 = capture_audio::SAMPLE_RATE;
 /// Interleaved samples in one 20 ms frame.
@@ -113,14 +113,16 @@ pub(crate) fn spawn_audio(
     mic: bool,
     out: broadcast::Sender<Arc<AudioPacket>>,
     stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<Stats>>,
     tell: Arc<dyn Fn(Event) + Send + Sync>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         // Sound that waits on a busy CPU comes out choppy.
         let _ = telinhas_capture::raise_thread_priority();
-        if let Err(reason) = run_audio(input, mic, &out, &stop) {
+        if let Err(reason) = run_audio(input, mic, &out, &stop, &stats) {
             tell(Event::AudioFailed(reason));
         }
+        stats.lock().unwrap().audio_sending = None;
     })
 }
 
@@ -129,6 +131,7 @@ fn run_audio(
     mic: bool,
     out: &broadcast::Sender<Arc<AudioPacket>>,
     stop: &AtomicBool,
+    stats: &Mutex<Stats>,
 ) -> Result<(), String> {
     let mut encoder = encoder()?;
     let mut packet = vec![0u8; MAX_PACKET];
@@ -165,13 +168,17 @@ fn run_audio(
             }
             Ok(())
         }
-        Some(AudioInput::System { exclude }) => {
-            capture(Some(AudioSource::System { exclude }), mic, send, stop)
-        }
+        Some(AudioInput::System { exclude }) => capture(
+            Some(AudioSource::System { exclude }),
+            mic,
+            send,
+            stop,
+            stats,
+        ),
         Some(AudioInput::Process { pid }) => {
-            capture(Some(AudioSource::Process { pid }), mic, send, stop)
+            capture(Some(AudioSource::Process { pid }), mic, send, stop, stats)
         }
-        None => capture(None, mic, send, stop),
+        None => capture(None, mic, send, stop, stats),
     }
 }
 
@@ -180,13 +187,63 @@ fn capture(
     mic: bool,
     send: impl FnMut(&[f32]) + Send + 'static,
     stop: &AtomicBool,
+    stats: &Mutex<Stats>,
 ) -> Result<(), String> {
     let capture = capture_audio::start_audio(source, mic, send).map_err(|e| e.to_string())?;
+    let mut shown = AudioSending::default();
+    let mut looked = Instant::now() - Duration::from_secs(1);
     while !stop.load(Ordering::Relaxed) {
+        if looked.elapsed() >= Duration::from_secs(1) {
+            looked = Instant::now();
+            let now = sending_from(&capture.stats());
+            if now != shown {
+                crate::log::line(&format!(
+                    "áudio: capturando {}{}",
+                    if now.sources.is_empty() {
+                        "nada ainda".to_owned()
+                    } else {
+                        now.sources.join(", ")
+                    },
+                    if now.mixers_left_out.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; mixer deixado de fora: {}",
+                            now.mixers_left_out.join(", ")
+                        )
+                    }
+                ));
+                stats.lock().unwrap().audio_sending = Some(now.clone());
+                shown = now;
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(capture);
     Ok(())
+}
+
+/// Which programs a capture takes, by name, for the person broadcasting.
+fn sending_from(stats: &capture_audio::AudioStats) -> AudioSending {
+    let mut sources: Vec<String> = stats
+        .taps
+        .iter()
+        .map(|tap| match tap.label.as_str() {
+            "system" => "sistema".to_owned(),
+            "microphone" => "microfone".to_owned(),
+            // `program.exe (1234)`: the process id says nothing to a person.
+            label => label
+                .rsplit_once(" (")
+                .map_or(label, |(name, _)| name)
+                .to_owned(),
+        })
+        .collect();
+    sources.sort();
+    sources.dedup();
+    AudioSending {
+        sources,
+        mixers_left_out: stats.mixers_left_out.clone(),
+    }
 }
 
 /// Decodes what arrives into `buffer`, and keeps the audio numbers.

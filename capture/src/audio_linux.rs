@@ -531,6 +531,7 @@ impl Capture {
         AudioStats {
             taps: self.taps.lock().unwrap().iter().map(Tap::stats).collect(),
             frames_out: self.frames_out.load(Ordering::Relaxed),
+            ..AudioStats::default()
         }
     }
 }

@@ -241,6 +241,7 @@ fn start_sound(
         spec.mic,
         out.clone(),
         Arc::clone(stop),
+        Arc::clone(&shared.stats),
         Arc::new(move |event| shared.tell(event)),
     );
 }

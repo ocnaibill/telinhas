@@ -35,6 +35,18 @@ fn normalize(name: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
+/// Programs that play again, on the real output, what other programs sent to
+/// their virtual outputs. Each program behind a mixer is captured directly
+/// anyway, so a mixer's own sound is only a copy of theirs: with what was
+/// left out (the call, the music) mixed back in, and the rest twice.
+fn is_mixer(name: &str) -> bool {
+    let name = normalize(name);
+    matches!(
+        name.as_str(),
+        "fifine genie" | "steelseriessonar" | "wavelink" | "wave link"
+    ) || name.starts_with("voicemeeter")
+}
+
 fn processes() -> System {
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
@@ -330,6 +342,7 @@ fn run_tap(
 
 pub struct Capture {
     taps: Arc<Mutex<Vec<Tap>>>,
+    mixers: Arc<Mutex<Vec<String>>>,
     frames_out: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -340,6 +353,7 @@ impl Capture {
         AudioStats {
             taps: self.taps.lock().unwrap().iter().map(Tap::stats).collect(),
             frames_out: self.frames_out.load(Ordering::Relaxed),
+            mixers_left_out: self.mixers.lock().unwrap().clone(),
         }
     }
 }
@@ -356,6 +370,7 @@ impl Drop for Capture {
 
 pub fn start(source: Option<AudioSource>, mic: bool, mut on_frame: FrameSink) -> Result<Capture> {
     let taps: Arc<Mutex<Vec<Tap>>> = Arc::default();
+    let mixers: Arc<Mutex<Vec<String>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
     let frames_out = Arc::new(AtomicU64::new(0));
     let mut threads = Vec::new();
@@ -373,7 +388,10 @@ pub fn start(source: Option<AudioSource>, mic: bool, mut on_frame: FrameSink) ->
                 .unwrap()
                 .push(start_tap(Target::Include(pid), label)?);
         }
-        Some(AudioSource::System { exclude }) if exclude.is_empty() => {
+        // One capture of everything is simplest, but it would also take a
+        // mixer's copy of every sound: with a mixer playing, go program by
+        // program as when something is left out.
+        Some(AudioSource::System { exclude }) if exclude.is_empty() && !mixer_playing() => {
             taps.lock()
                 .unwrap()
                 .push(start_tap(Target::SystemExceptUs, "system".to_owned())?);
@@ -381,11 +399,11 @@ pub fn start(source: Option<AudioSource>, mic: bool, mut on_frame: FrameSink) ->
         Some(AudioSource::System { exclude }) => {
             // Windows cannot leave out several programs at once, so every other
             // program is captured on its own, as they appear and go.
-            let (taps, stop) = (Arc::clone(&taps), Arc::clone(&stop));
+            let (taps, mixers, stop) = (Arc::clone(&taps), Arc::clone(&mixers), Arc::clone(&stop));
             threads.push(
                 std::thread::Builder::new()
                     .name("telinhas-audio-discovery".to_owned())
-                    .spawn(move || discover(&exclude, &taps, &stop))
+                    .spawn(move || discover(&exclude, &taps, &mixers, &stop))
                     .map_err(os)?,
             );
         }
@@ -432,6 +450,7 @@ pub fn start(source: Option<AudioSource>, mic: bool, mut on_frame: FrameSink) ->
     }
     Ok(Capture {
         taps,
+        mixers,
         frames_out,
         stop,
         threads,
@@ -440,7 +459,12 @@ pub fn start(source: Option<AudioSource>, mic: bool, mut on_frame: FrameSink) ->
 
 /// Keeps one capture per program that is not excluded, following the programs
 /// that start and stop making sound.
-fn discover(exclude: &[String], taps: &Mutex<Vec<Tap>>, stop: &AtomicBool) {
+fn discover(
+    exclude: &[String],
+    taps: &Mutex<Vec<Tap>>,
+    mixers: &Mutex<Vec<String>>,
+    stop: &AtomicBool,
+) {
     if initialize_mta().ok().is_err() {
         return;
     }
@@ -466,7 +490,15 @@ fn discover(exclude: &[String], taps: &Mutex<Vec<Tap>>, stop: &AtomicBool) {
                 // The app's own sound, and any program the person left out
                 // (or one of its children).
                 for id in &lineage {
-                    if *id == own || excluded.contains(&normalize(&process_name(&system, *id))) {
+                    let name = process_name(&system, *id);
+                    if *id == own || excluded.contains(&normalize(&name)) {
+                        continue 'session;
+                    }
+                    if is_mixer(&name) {
+                        let mut mixers = mixers.lock().unwrap();
+                        if !mixers.contains(&name) {
+                            mixers.push(name);
+                        }
                         continue 'session;
                     }
                 }
@@ -501,6 +533,32 @@ fn discover(exclude: &[String], taps: &Mutex<Vec<Tap>>, stop: &AtomicBool) {
     }
 }
 
+/// Whether a known mixer has an audio session now.
+fn mixer_playing() -> bool {
+    let Ok(found) = sessions() else {
+        return false;
+    };
+    let system = processes();
+    found
+        .iter()
+        .any(|session| is_mixer(&process_name(&system, session.pid)))
+}
+
 fn lineage_contains(system: &System, pid: u32, ancestor: u32) -> bool {
     lineage(system, pid)[1..].contains(&ancestor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixers_are_known_by_name() {
+        assert!(is_mixer("fifine Genie.exe"));
+        assert!(is_mixer("VoicemeeterPro.exe"));
+        assert!(is_mixer("voicemeeter8x64.exe"));
+        assert!(is_mixer("SteelSeriesSonar.exe"));
+        assert!(!is_mixer("Discord.exe"));
+        assert!(!is_mixer("TransportFever3.exe"));
+    }
 }

@@ -31,7 +31,7 @@ pub use log::path as log_path;
 pub use nat::{NatReport, Verdict as NatVerdict, check as check_nat};
 pub use picture::Picture;
 pub use send::{BroadcastSource, BroadcastSpec};
-pub use stats::{AudioReceiving, LinkStatus, Path, Receiving, Sending, Stats};
+pub use stats::{AudioReceiving, AudioSending, LinkStatus, Path, Receiving, Sending, Stats};
 pub use telinhas_protocol::{PeerId, SignalKind, Value};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
