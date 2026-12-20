@@ -132,6 +132,9 @@ pub async fn serve_with_files(
     .await
 }
 
+/// How long a closing socket waits for the client to close as well.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
 /// The client address. `CF-Connecting-IP` counts only when the socket peer is
 /// a trusted proxy, such as the local Cloudflare Tunnel (DEC-48).
 pub(crate) fn client_ip(cfg: &Config, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
@@ -204,6 +207,18 @@ async fn run_socket(hub: Arc<Hub>, mut socket: WebSocket, ip: IpAddr) {
                 }
                 Some(Out::Close) => {
                     let _ = socket.send(Message::Close(None)).await;
+                    // Wait for the client to close too before dropping the
+                    // socket: dropped with the client's data still unread,
+                    // Windows resets the connection, and the client can lose
+                    // the last message (such as why it was turned away).
+                    let _ = tokio::time::timeout(CLOSE_GRACE, async {
+                        while let Some(Ok(frame)) = socket.recv().await {
+                            if matches!(frame, Message::Close(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
                     break;
                 }
                 None => break,
