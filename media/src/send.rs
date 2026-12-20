@@ -216,6 +216,20 @@ impl Frames {
             _ => None,
         };
         let session = start_capture(source, options, &latest, &delivered)?;
+        // What Windows accepted, to tell from the log whether a cursor that
+        // vanished in a game was asked to be drawn into the capture.
+        crate::log::line(&format!(
+            "captura: {source:?}, cursor pedido {}, aceito {}; borda: {}; taxa: {}; em primeiro plano: {}",
+            if spec.cursor { "sim" } else { "não" },
+            if session.cursor_applied() {
+                "sim"
+            } else {
+                "não"
+            },
+            session.border_status(),
+            session.max_fps_status(),
+            capture::foreground_process().as_deref().unwrap_or("?"),
+        ));
         let waited = Instant::now();
         while latest.lock().unwrap().bgra.is_empty() {
             if waited.elapsed() > Duration::from_secs(5) {
