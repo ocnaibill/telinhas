@@ -168,6 +168,33 @@ pub struct FrameRef<'a> {
     pub copy_micros: u32,
 }
 
+/// How a running capture is doing, for noticing that it stopped. A capture
+/// that delivers nothing is not always broken (a still screen delivers
+/// nothing either), so this says what the system told us.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Health {
+    /// The source is gone (its window was closed or replaced): this session
+    /// will not deliver again.
+    pub closed: bool,
+    /// The graphics device was lost (a driver reset, a switch of GPU): this
+    /// session will not deliver again.
+    pub device_lost: bool,
+    /// The captured window is minimized: the system sends nothing of it until
+    /// it is restored.
+    pub minimized: bool,
+    /// Frames that arrived but could not be read.
+    pub errors: u64,
+    /// The last of those errors, in words.
+    pub last_error: Option<String>,
+}
+
+impl Health {
+    /// Nothing more will come from this session: it has to be started again.
+    pub fn dead(&self) -> bool {
+        self.closed || self.device_lost
+    }
+}
+
 /// A running capture. Dropping it stops the capture.
 pub struct Session {
     inner: imp::Session,
@@ -202,6 +229,11 @@ impl Session {
     /// Whether the system accepted the cursor setting.
     pub fn cursor_applied(&self) -> bool {
         self.inner.cursor_applied()
+    }
+
+    /// Whether the capture still works, as far as the system says.
+    pub fn health(&self) -> Health {
+        self.inner.health()
     }
 }
 

@@ -127,10 +127,57 @@ enum Frames {
     },
     Capture {
         latest: Arc<Mutex<Latest>>,
-        /// How many pictures the capture has delivered so far.
+        /// How many pictures the capture has delivered so far, across restarts.
         delivered: Arc<AtomicU64>,
-        session: capture::Session,
+        /// `None` only between stopping a dead session and starting the next.
+        session: Option<capture::Session>,
+        source: capture::Source,
+        options: CaptureOptions,
+        /// The captured window's program and title, to find it again if the
+        /// program replaces its window (games do, when switching to full screen).
+        window: Option<(u32, String)>,
     },
+}
+
+/// Starts a capture that keeps the newest picture in `latest`.
+fn start_capture(
+    source: capture::Source,
+    options: CaptureOptions,
+    latest: &Arc<Mutex<Latest>>,
+    delivered: &Arc<AtomicU64>,
+) -> capture::Result<capture::Session> {
+    let sink = Arc::clone(latest);
+    let counter = Arc::clone(delivered);
+    capture::start(source, options, move |frame| {
+        // Even sizes only: H.264 needs them.
+        counter.fetch_add(1, Ordering::Relaxed);
+        let (w, h) = (frame.width & !1, frame.height & !1);
+        let mut latest = sink.lock().unwrap();
+        latest.width = w;
+        latest.height = h;
+        latest.bgra.clear();
+        let row = w as usize * 4;
+        for line in frame.bgra.chunks(frame.stride).take(h as usize) {
+            latest.bgra.extend_from_slice(&line[..row]);
+        }
+    })
+}
+
+/// The window that took the place of a closed one: same program, the same
+/// title if there is one, otherwise the program's biggest window.
+fn successor(pid: u32, title: &str) -> Option<isize> {
+    let windows = capture::list_windows().ok()?;
+    let mine: Vec<_> = windows
+        .iter()
+        .filter(|w| w.pid == pid && !w.minimized)
+        .collect();
+    mine.iter()
+        .find(|w| w.title == title)
+        .or_else(|| {
+            mine.iter()
+                .max_by_key(|w| u64::from(w.width) * u64::from(w.height))
+        })
+        .map(|w| w.handle)
 }
 
 impl Frames {
@@ -148,30 +195,21 @@ impl Frames {
         };
         capture::init_dpi_awareness();
         let latest: Arc<Mutex<Latest>> = Arc::default();
-        let sink = Arc::clone(&latest);
         let delivered = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&delivered);
-        let session = capture::start(
-            source,
-            CaptureOptions {
-                cursor: spec.cursor,
-                border: spec.border,
-                max_fps: Some(spec.fps),
-            },
-            move |frame| {
-                // Even sizes only: H.264 needs them.
-                counter.fetch_add(1, Ordering::Relaxed);
-                let (w, h) = (frame.width & !1, frame.height & !1);
-                let mut latest = sink.lock().unwrap();
-                latest.width = w;
-                latest.height = h;
-                latest.bgra.clear();
-                let row = w as usize * 4;
-                for line in frame.bgra.chunks(frame.stride).take(h as usize) {
-                    latest.bgra.extend_from_slice(&line[..row]);
-                }
-            },
-        )?;
+        let options = CaptureOptions {
+            cursor: spec.cursor,
+            border: spec.border,
+            max_fps: Some(spec.fps),
+        };
+        let window = match source {
+            capture::Source::Window(handle) => capture::list_windows()
+                .ok()
+                .and_then(|all| all.into_iter().find(|w| w.handle == handle))
+                .filter(|w| w.pid != 0)
+                .map(|w| (w.pid, w.title)),
+            _ => None,
+        };
+        let session = start_capture(source, options, &latest, &delivered)?;
         let waited = Instant::now();
         while latest.lock().unwrap().bgra.is_empty() {
             if waited.elapsed() > Duration::from_secs(5) {
@@ -182,8 +220,65 @@ impl Frames {
         Ok(Self::Capture {
             latest,
             delivered,
-            session,
+            session: Some(session),
+            source,
+            options,
+            window,
         })
+    }
+
+    /// What the system says about the capture.
+    fn health(&self) -> capture::Health {
+        match self {
+            Self::Capture {
+                session: Some(session),
+                ..
+            } => session.health(),
+            Self::Capture { session: None, .. } => capture::Health {
+                closed: true,
+                ..capture::Health::default()
+            },
+            Self::Synthetic { .. } => capture::Health::default(),
+        }
+    }
+
+    /// Stops the capture and starts it again, following the window to its
+    /// replacement if it is gone. The last picture stays until a new one comes.
+    /// Says what it did.
+    fn restart(&mut self) -> std::result::Result<String, String> {
+        let Self::Capture {
+            latest,
+            delivered,
+            session,
+            source,
+            options,
+            window,
+        } = self
+        else {
+            return Ok(String::new());
+        };
+        // The old session goes first: two captures of one window fight.
+        drop(session.take());
+        match start_capture(*source, *options, latest, delivered) {
+            Ok(started) => {
+                *session = Some(started);
+                Ok("recomeçou".to_owned())
+            }
+            Err(error) => {
+                let Some(handle) = window
+                    .as_ref()
+                    .and_then(|(pid, title)| successor(*pid, title))
+                else {
+                    return Err(error.to_string());
+                };
+                let started =
+                    start_capture(capture::Source::Window(handle), *options, latest, delivered)
+                        .map_err(|e| format!("{error}; a janela nova também falhou: {e}"))?;
+                *source = capture::Source::Window(handle);
+                *session = Some(started);
+                Ok("a janela foi recriada pelo programa; seguindo a nova".to_owned())
+            }
+        }
     }
 
     fn delivered(&self) -> u64 {
@@ -268,7 +363,7 @@ fn run(
     stats: &Mutex<Stats>,
     tell: &dyn Fn(Event),
 ) -> Result<()> {
-    let frames = Frames::open(&spec)?;
+    let mut frames = Frames::open(&spec)?;
     // Stay under the estimate, with a low floor: a floor above the estimate
     // piles up a queue whose delay grows without bound.
     let pick = |headroom: f64| -> u32 {
@@ -324,7 +419,9 @@ fn run(
     let mut scaled = Vec::new();
     let (mut window, mut window_frames, mut window_bytes) = (Instant::now(), 0u32, 0usize);
     let mut window_delivered = 0u64;
+    let mut watchdog = Watchdog::new(frames.delivered());
     while !stop.load(Ordering::Relaxed) {
+        watchdog.check(&mut frames);
         let wanted = pick(headroom);
         if wanted.abs_diff(kbps) * 100 / kbps.max(1) > CEILING_STEP_PERCENT
             && last_ceiling_change.elapsed() >= MIN_CEILING_INTERVAL
@@ -413,6 +510,9 @@ fn run(
             sending.height = h;
             sending.encode_ms = smooth(sending.encode_ms, encode_ms);
             sending.copy_ms = smooth(sending.copy_ms, copy_ms);
+            sending.capture_age_ms = watchdog.age().as_secs_f32() * 1000.0;
+            sending.capture_restarts = watchdog.restarts;
+            sending.capture_problem.clone_from(&watchdog.problem);
             if elapsed >= 1.0 {
                 let delivered = frames.delivered();
                 sending.capture_fps = (delivered - window_delivered) as f32 / elapsed;
@@ -433,8 +533,159 @@ fn run(
             next = now; // fell far behind; do not try to catch up
         }
     }
-    if let Frames::Capture { session, .. } = frames {
+    if let Frames::Capture {
+        session: Some(session),
+        ..
+    } = frames
+    {
         session.stop();
     }
     Ok(())
+}
+
+/// A capture that has delivered nothing for this long is started again,
+/// which is what stopping and starting the broadcast by hand used to fix.
+const STALL_FIRST: Duration = Duration::from_secs(3);
+/// The wait doubles after each restart, up to this, so a screen that is only
+/// still (it delivers nothing either) is not restarted all the time.
+const STALL_MAX: Duration = Duration::from_secs(30);
+/// Pictures arriving steadily this long mean the capture is well again.
+const HEALTHY_AFTER: Duration = Duration::from_secs(10);
+/// A gap longer than this between pictures is not "arriving steadily".
+const STEADY_GAP: Duration = Duration::from_secs(1);
+const CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// Watches the capture: notices when it stops delivering, says why if the
+/// system knows, and starts it again.
+struct Watchdog {
+    seen: u64,
+    /// When the newest picture arrived.
+    fresh_at: Instant,
+    /// Since when pictures have been arriving without long gaps.
+    steady_since: Instant,
+    wait: Duration,
+    tried_at: Option<Instant>,
+    checked_at: Instant,
+    restarts: u32,
+    /// What is wrong, in words for the person broadcasting.
+    problem: Option<String>,
+    minimized: bool,
+}
+
+impl Watchdog {
+    fn new(delivered: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            seen: delivered,
+            fresh_at: now,
+            steady_since: now,
+            wait: STALL_FIRST,
+            tried_at: None,
+            checked_at: now,
+            restarts: 0,
+            problem: None,
+            minimized: false,
+        }
+    }
+
+    /// How long ago the newest picture arrived.
+    fn age(&self) -> Duration {
+        self.fresh_at.elapsed()
+    }
+
+    fn check(&mut self, frames: &mut Frames) {
+        if matches!(frames, Frames::Synthetic { .. }) {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.checked_at) < CHECK_EVERY {
+            return;
+        }
+        self.checked_at = now;
+
+        let delivered = frames.delivered();
+        if delivered != self.seen {
+            self.seen = delivered;
+            if now.duration_since(self.fresh_at) > STEADY_GAP {
+                self.steady_since = now;
+            }
+            self.fresh_at = now;
+            if now.duration_since(self.steady_since) >= HEALTHY_AFTER {
+                self.wait = STALL_FIRST;
+            }
+            if self.problem.is_some() {
+                crate::log::line("captura: as imagens voltaram");
+                self.problem = None;
+            }
+        }
+
+        let health = frames.health();
+        if health.minimized != self.minimized {
+            self.minimized = health.minimized;
+            crate::log::line(if health.minimized {
+                "captura: a janela foi minimizada, o Windows não manda imagem dela"
+            } else {
+                "captura: a janela voltou do minimizado"
+            });
+        }
+        let age = now.duration_since(self.fresh_at);
+        let reason = if health.closed {
+            "a janela transmitida foi fechada".to_owned()
+        } else if health.device_lost {
+            format!(
+                "a placa de vídeo perdeu a captura ({})",
+                health.last_error.as_deref().unwrap_or("sem detalhe")
+            )
+        } else if health.minimized {
+            // Nothing to restart: Windows sends a minimized window's picture
+            // again once it is restored.
+            self.problem = Some(
+                "A janela transmitida está minimizada: os outros veem a imagem parada.".to_owned(),
+            );
+            return;
+        } else if age >= self.wait {
+            match health.errors {
+                0 => format!("nenhuma imagem nova há {} s", age.as_secs()),
+                n => format!(
+                    "nenhuma imagem nova há {} s, {n} erros de leitura (último: {})",
+                    age.as_secs(),
+                    health.last_error.as_deref().unwrap_or("sem detalhe")
+                ),
+            }
+        } else {
+            return;
+        };
+        if self
+            .tried_at
+            .is_some_and(|tried| now.duration_since(tried) < self.wait)
+        {
+            return;
+        }
+        self.tried_at = Some(now);
+        self.restarts += 1;
+        self.wait = (self.wait * 2).min(STALL_MAX);
+        match frames.restart() {
+            Ok(note) => {
+                crate::log::line(&format!(
+                    "captura: {reason}; {note} (vez {})",
+                    self.restarts
+                ));
+                // A still screen also gets here; it is only a problem if the
+                // system said something was wrong.
+                if health.dead() {
+                    self.problem = Some(format!("A captura caiu ({reason}) e foi retomada."));
+                }
+            }
+            Err(error) => {
+                crate::log::line(&format!(
+                    "captura: {reason}; não deu para recomeçar: {error} (vez {})",
+                    self.restarts
+                ));
+                self.problem = Some(format!(
+                    "A captura parou ({reason}). Tentando de novo a cada {} s.",
+                    self.wait.as_secs()
+                ));
+            }
+        }
+    }
 }

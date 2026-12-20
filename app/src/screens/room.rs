@@ -27,6 +27,10 @@ struct Actions {
 /// Capacity the room is sized for (DEC-03, DEC-24): above it, only a warning.
 const COMFORTABLE_PEOPLE: usize = 12;
 
+/// A viewer that confirmed no picture for this long sees a still picture,
+/// whatever the connection says.
+const VIEWER_STALE_SECS: f32 = 3.0;
+
 fn nice_rate(kbps: u32) -> String {
     if kbps >= 1000 {
         format!("{:.1} Mbps", f64::from(kbps) / 1000.0).replace('.', ",")
@@ -306,8 +310,24 @@ impl TelinhasApp {
                 s.copy_ms,
                 s.encode_ms
             ));
+            lines.push(format!(
+                "  captura: imagem nova há {:.1} s  ·  retomada {} vezes{}",
+                s.capture_age_ms / 1000.0,
+                s.capture_restarts,
+                s.capture_problem
+                    .as_ref()
+                    .map_or(String::new(), |p| format!("  ·  {p}"))
+            ));
             for (peer, path) in &stats.viewers {
-                lines.push(format!("  para {}: {}", name(*peer), path_line(path)));
+                let seen = path.confirmed_at.map_or("nunca".to_owned(), |at| {
+                    format!("há {:.1} s", at.elapsed().as_secs_f32())
+                });
+                lines.push(format!(
+                    "  para {}: recebendo {:.0} fps, última imagem confirmada {seen}",
+                    name(*peer),
+                    path.confirmed_fps
+                ));
+                lines.push(format!("    {}", path_line(path)));
             }
         }
         for (peer, r) in &stats.receiving {
@@ -414,10 +434,50 @@ impl TelinhasApp {
             });
     }
 
+    /// What is wrong with my broadcast right now, as the others see it: the
+    /// capture stopped, or a viewer gets no new pictures. Empty when all is well.
+    fn broadcast_warnings(&self, room: &Room) -> Vec<String> {
+        let Some(media) = self.media.as_ref().filter(|_| room.broadcasting) else {
+            return Vec::new();
+        };
+        let stats = media.stats();
+        let mut warnings = Vec::new();
+        if let Some(problem) = stats
+            .sending
+            .as_ref()
+            .and_then(|s| s.capture_problem.clone())
+        {
+            warnings.push(problem);
+        }
+        let mut links: Vec<_> = stats
+            .links
+            .iter()
+            .filter(|((_, outgoing), _)| *outgoing)
+            .collect();
+        links.sort_by_key(|((peer, _), _)| *peer);
+        for ((peer, _), link) in links {
+            let name = room.name_of(*peer).unwrap_or("?");
+            if link.stage != "conectada" {
+                warnings.push(format!("Conectando com {name}: {}", link.stage));
+                continue;
+            }
+            let stale = stats
+                .viewers
+                .get(peer)
+                .and_then(|path| path.confirmed_at)
+                .map(|at| at.elapsed().as_secs_f32());
+            if let Some(secs) = stale.filter(|secs| *secs >= VIEWER_STALE_SECS) {
+                warnings.push(format!("{name} não recebe imagem nova há {secs:.0} s"));
+            }
+        }
+        warnings
+    }
+
     fn banners(&mut self, ui: &mut egui::Ui, room: &Room) {
         let software = room.broadcasting && self.sim.software_encoder;
         let reconnecting = self.sim.reconnecting || self.reconnecting;
-        if !reconnecting && !software {
+        let warnings = self.broadcast_warnings(room);
+        if !reconnecting && !software && warnings.is_empty() {
             return;
         }
         egui::Panel::top("banners")
@@ -445,6 +505,12 @@ impl TelinhasApp {
                         );
                     }
                 });
+                for warning in &warnings {
+                    ui.label(
+                        RichText::new(format!("{}  {warning}", theme::icons::WARNING))
+                            .color(theme::AMBER),
+                    );
+                }
             });
     }
 

@@ -308,6 +308,7 @@ pub(crate) fn parse_path(text: &str) -> Option<crate::stats::Path> {
         network_ms: next()?,
         viewer_ms: next()?,
         estimate_kbps: next()?,
+        ..crate::stats::Path::default()
     })
 }
 
@@ -620,14 +621,9 @@ impl SendLink {
         Ok(())
     }
 
-    /// Whether the connection is still alive.
-    pub fn failed(&self) -> bool {
-        matches!(
-            *self.state.borrow(),
-            RTCPeerConnectionState::Failed
-                | RTCPeerConnectionState::Closed
-                | RTCPeerConnectionState::Disconnected
-        )
+    /// Where the connection stands now.
+    pub fn state(&self) -> RTCPeerConnectionState {
+        *self.state.borrow()
     }
 
     pub async fn write(&self, data: Bytes, duration: Duration) -> Result<()> {

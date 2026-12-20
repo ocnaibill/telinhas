@@ -42,6 +42,10 @@ impl Session {
     pub fn cursor_applied(&self) -> bool {
         false
     }
+
+    pub fn health(&self) -> crate::Health {
+        crate::Health::default()
+    }
 }
 
 pub fn start(

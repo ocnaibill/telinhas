@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use webrtc::data_channel::DataChannelEvent;
+use webrtc::peer_connection::RTCPeerConnectionState;
 
 use telinhas_protocol::{PeerId, SignalKind, Value};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -22,6 +23,13 @@ use crate::{AudioBuffers, Command, Event, EventSender, Latest};
 const LOST_AFTER: Duration = Duration::from_secs(2);
 /// Never allow fewer pictures in flight than this, whatever the frame rate.
 const MIN_IN_FLIGHT: usize = 8;
+/// A viewer's connection that ended while the broadcast goes on is made again
+/// after this long. Before, it stayed down until the broadcast was restarted
+/// by hand, and the viewer saw a still picture.
+const REDIAL_AFTER: Duration = Duration::from_secs(2);
+/// `Disconnected` often comes back by itself (a Wi-Fi hiccup, a NAT rebinding):
+/// give it this long before giving the connection up.
+const DISCONNECTED_GRACE: Duration = Duration::from_secs(8);
 
 pub(crate) struct Shared {
     /// The link settings. The relays arrive after joining a room, so this changes.
@@ -84,6 +92,9 @@ struct Broadcast {
 
 /// Dropping `stop` tells the task to close its connection and end.
 struct Outgoing {
+    /// Tells this link from the one that replaces it, so that a late request
+    /// to redial an old link does nothing.
+    id: u64,
     /// Answers from the viewer.
     answers: UnboundedSender<Value>,
     _stop: oneshot::Sender<()>,
@@ -98,12 +109,36 @@ struct State {
     broadcast: Option<Broadcast>,
     outgoing: HashMap<PeerId, Outgoing>,
     incoming: HashMap<PeerId, Incoming>,
+    /// Where an outgoing link that ended asks to be made again.
+    redial: Option<UnboundedSender<(PeerId, u64)>>,
+    next_id: u64,
 }
 
 pub(crate) async fn run(shared: Shared, mut inbox: UnboundedReceiver<Command>) {
     let shared = Arc::new(shared);
-    let mut state = State::default();
-    while let Some(command) = inbox.recv().await {
+    let (redial, mut redials) = unbounded_channel::<(PeerId, u64)>();
+    let mut state = State {
+        redial: Some(redial),
+        ..State::default()
+    };
+    loop {
+        let command = tokio::select! {
+            command = inbox.recv() => match command {
+                Some(command) => command,
+                None => break,
+            },
+            Some((peer, id)) = redials.recv() => {
+                // Only the link that ended, and only while there is still a
+                // broadcast and the viewer is still in the room.
+                if state.broadcast.is_some()
+                    && state.outgoing.get(&peer).is_some_and(|out| out.id == id)
+                {
+                    crate::log::line(&format!("envio {peer:?}: refazendo a conexão"));
+                    start_outgoing(&shared, &mut state, peer);
+                }
+                continue;
+            }
+        };
         match command {
             Command::StartBroadcast { spec, viewers } => {
                 if state.broadcast.is_some() {
@@ -301,8 +336,14 @@ fn start_outgoing(shared: &Arc<Shared>, state: &mut State, peer: PeerId) {
     let need_key = Arc::clone(&broadcast.need_key);
     let targets = Arc::clone(&broadcast.targets);
     let shared = Arc::clone(shared);
+    let id = state.next_id;
+    state.next_id += 1;
+    let redial = state.redial.clone();
     tokio::spawn(async move {
-        shared.note(peer, true, |s| s.stage = "criando a conexão".to_owned());
+        shared.note(peer, true, |s| {
+            s.stage = "criando a conexão".to_owned();
+            s.error = None;
+        });
         let mut link = match SendLink::new(&shared.link()).await {
             Ok(link) => link,
             Err(error) => {
@@ -310,33 +351,60 @@ fn start_outgoing(shared: &Arc<Shared>, state: &mut State, peer: PeerId) {
                     s.stage = "falhou".to_owned();
                     s.error = Some(error.to_string());
                 });
+                redial_later(stop, redial, peer, id).await;
                 return;
             }
         };
-        tokio::select! {
-            _ = &mut stop => {}
+        let ended = tokio::select! {
+            _ = &mut stop => false,
             // One viewer failing must not stop the others, so the error ends
             // only this task.
             result = drive_outgoing(&shared, peer, &mut link, Feeds { answers, frames, sound }, &need_key, &targets) => {
                 shared.note(peer, true, |s| match result {
-                    Ok(()) => s.stage = "encerrada".to_owned(),
+                    Ok(why) => {
+                        s.stage = "encerrada".to_owned();
+                        s.error = Some(why);
+                    }
                     Err(error) => {
                         s.stage = "falhou".to_owned();
                         s.error = Some(format!("{error:#}"));
                     }
                 });
+                true
             }
-        }
+        };
         targets.lock().unwrap().remove(&peer);
         link.close().await;
+        if ended {
+            redial_later(stop, redial, peer, id).await;
+        }
     });
     state.outgoing.insert(
         peer,
         Outgoing {
+            id,
             answers: answers_tx,
             _stop: stop_tx,
         },
     );
+}
+
+/// Asks the actor to make this viewer's link again after `REDIAL_AFTER`,
+/// unless the link is stopped first (the viewer left, the broadcast ended).
+async fn redial_later(
+    mut stop: oneshot::Receiver<()>,
+    redial: Option<UnboundedSender<(PeerId, u64)>>,
+    peer: PeerId,
+    id: u64,
+) {
+    tokio::select! {
+        _ = &mut stop => {}
+        () = tokio::time::sleep(REDIAL_AFTER) => {
+            if let Some(redial) = redial {
+                let _ = redial.send((peer, id));
+            }
+        }
+    }
 }
 
 /// What one viewer's link receives from the rest of the media layer.
@@ -354,7 +422,7 @@ async fn drive_outgoing(
     feeds: Feeds,
     need_key: &AtomicBool,
     targets: &Targets,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let Feeds {
         mut answers,
         mut frames,
@@ -399,6 +467,9 @@ async fn drive_outgoing(
     let mut open = false;
     let mut sound_open = true;
     let mut last_feedback = Instant::now();
+    let mut disconnected_at: Option<Instant> = None;
+    // Confirmations counted over about a second, for `confirmed_fps`.
+    let (mut window, mut window_confirmed) = (Instant::now(), 0u32);
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
@@ -418,7 +489,7 @@ async fn drive_outgoing(
                     link.write(encoded.data.clone(), encoded.duration).await?;
                 }
                 Err(RecvError::Lagged(_)) => need_key.store(true, Ordering::Relaxed),
-                Err(RecvError::Closed) => return Ok(()),
+                Err(RecvError::Closed) => return Ok("a transmissão terminou".to_owned()),
             },
             packet = sound.recv(), if sound_open => match packet {
                 Ok(packet) => {
@@ -450,6 +521,13 @@ async fn drive_outgoing(
                     path.network_ms = smooth(path.network_ms, (total - encode - held).max(0.0));
                     path.estimate_kbps =
                         (f64::from_bits(link.estimate.load(Ordering::Relaxed)) / 1000.0) as f32;
+                    path.confirmed_at = Some(Instant::now());
+                    window_confirmed += 1;
+                    let elapsed = window.elapsed().as_secs_f32();
+                    if elapsed >= 1.0 {
+                        path.confirmed_fps = window_confirmed as f32 / elapsed;
+                        (window, window_confirmed) = (Instant::now(), 0);
+                    }
                     shared.stats.lock().unwrap().viewers.insert(peer, path.clone());
                     // Tell the viewer too, so its screen can show where the time goes.
                     if open && last_feedback.elapsed() >= Duration::from_millis(500) {
@@ -467,12 +545,35 @@ async fn drive_outgoing(
                             .await;
                     }
                 }
-                Some(DataChannelEvent::OnClose) | None => return Ok(()),
+                Some(DataChannelEvent::OnClose) | None => {
+                    return Ok("o canal de confirmações fechou".to_owned());
+                }
                 _ => {}
             },
         }
-        if link.failed() {
-            return Ok(());
+        match link.state() {
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                return Ok(format!("conexão {:?}", link.state()));
+            }
+            RTCPeerConnectionState::Disconnected => {
+                let since = *disconnected_at.get_or_insert_with(|| {
+                    crate::log::line(&format!(
+                        "envio {peer:?}: conexão Disconnected, esperando voltar"
+                    ));
+                    Instant::now()
+                });
+                if since.elapsed() >= DISCONNECTED_GRACE {
+                    return Ok(format!(
+                        "conexão Disconnected por mais de {} s",
+                        DISCONNECTED_GRACE.as_secs()
+                    ));
+                }
+            }
+            _ => {
+                if disconnected_at.take().is_some() {
+                    crate::log::line(&format!("envio {peer:?}: a conexão voltou sozinha"));
+                }
+            }
         }
     }
 }

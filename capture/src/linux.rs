@@ -95,6 +95,12 @@ impl Session {
     pub fn cursor_applied(&self) -> bool {
         self.cursor
     }
+
+    /// The PipeWire stream does not report its end here yet: a stall is
+    /// noticed by the frames that stop arriving.
+    pub fn health(&self) -> crate::Health {
+        crate::Health::default()
+    }
 }
 
 impl Drop for Session {

@@ -33,7 +33,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
@@ -52,15 +53,15 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::core::{IInspectable, Interface};
 
 use crate::{
-    CaptureSupport, Error, FrameRef, Gpu, GpuVendor, Monitor, Options, Pacer, Result, Source,
-    Window,
+    CaptureSupport, Error, FrameRef, Gpu, GpuVendor, Health, Monitor, Options, Pacer, Result,
+    Source, Window,
 };
 
 impl From<windows::core::Error> for Error {
@@ -356,6 +357,15 @@ struct Pipeline {
 unsafe impl Send for Pipeline {}
 
 impl Pipeline {
+    /// Whether the D3D device behind the capture is gone (a driver reset, a
+    /// GPU switch). Nothing it captures can be read after that.
+    fn device_lost(&self) -> bool {
+        match unsafe { self.context.GetDevice() } {
+            Ok(device) => unsafe { device.GetDeviceRemovedReason() }.is_err(),
+            Err(_) => true,
+        }
+    }
+
     fn handle(&mut self, pool: &Direct3D11CaptureFramePool) -> windows::core::Result<()> {
         let frame = pool.TryGetNextFrame()?;
         let content = frame.ContentSize()?;
@@ -440,6 +450,15 @@ impl Pipeline {
     }
 }
 
+/// What went wrong while capturing, written by the system's threads.
+#[derive(Default)]
+struct Trouble {
+    closed: bool,
+    device_lost: bool,
+    errors: u64,
+    last_error: Option<String>,
+}
+
 pub struct Session {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -448,6 +467,11 @@ pub struct Session {
     max_fps_status: String,
     paced_out: Arc<AtomicU64>,
     cursor_applied: bool,
+    trouble: Arc<Mutex<Trouble>>,
+    /// The captured window, to ask whether it still exists or is minimized.
+    window: Option<isize>,
+    /// Kept so that its `Closed` event keeps arriving.
+    _item: GraphicsCaptureItem,
     _pipeline: Arc<Mutex<Pipeline>>,
 }
 
@@ -470,6 +494,23 @@ impl Session {
 
     pub fn cursor_applied(&self) -> bool {
         self.cursor_applied
+    }
+
+    pub fn health(&self) -> Health {
+        let trouble = self
+            .trouble
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let window = self.window.map(|handle| HWND(handle as *mut c_void));
+        // A window that no longer exists may not have said so through `Closed`.
+        let gone = window.is_some_and(|w| !unsafe { IsWindow(Some(w)) }.as_bool());
+        Health {
+            closed: trouble.closed || gone,
+            device_lost: trouble.device_lost,
+            minimized: window.is_some_and(|w| unsafe { IsIconic(w) }.as_bool()),
+            errors: trouble.errors,
+            last_error: trouble.last_error.clone(),
+        }
     }
 }
 
@@ -574,6 +615,21 @@ pub fn start(source: Source, options: Options, on_frame: FrameCallback) -> Resul
         _ => (None, full_rate_note),
     };
     let paced_out = Arc::new(AtomicU64::new(0));
+    let trouble: Arc<Mutex<Trouble>> = Arc::default();
+
+    // A window that closes (or a game that replaces its window when it
+    // switches to full screen) ends the capture for good: say so, instead of
+    // going quiet as a still screen would.
+    let closed = Arc::clone(&trouble);
+    item.Closed(
+        &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+            closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed = true;
+            Ok(())
+        }),
+    )?;
 
     let pipeline = Arc::new(Mutex::new(Pipeline {
         context,
@@ -585,14 +641,29 @@ pub fn start(source: Source, options: Options, on_frame: FrameCallback) -> Resul
         paced_out: Arc::clone(&paced_out),
     }));
     let handler_pipeline = Arc::clone(&pipeline);
+    let handler_trouble = Arc::clone(&trouble);
     pool.FrameArrived(
         &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
             if let Some(pool) = pool.as_ref() {
                 let mut pipeline = handler_pipeline
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // A frame that cannot be read is dropped; the next one tries again.
-                let _ = pipeline.handle(pool);
+                // A frame that cannot be read is dropped and the next one
+                // tries again, but it is counted: a lost device fails every
+                // frame from now on, and the broadcast must hear about it.
+                if let Err(error) = pipeline.handle(pool) {
+                    let code = error.code();
+                    let lost = code == DXGI_ERROR_DEVICE_REMOVED
+                        || code == DXGI_ERROR_DEVICE_RESET
+                        || code == DXGI_ERROR_DEVICE_HUNG
+                        || pipeline.device_lost();
+                    let mut trouble = handler_trouble
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    trouble.errors += 1;
+                    trouble.last_error = Some(error.to_string());
+                    trouble.device_lost |= lost;
+                }
             }
             Ok(())
         }),
@@ -607,6 +678,12 @@ pub fn start(source: Source, options: Options, on_frame: FrameCallback) -> Resul
         max_fps_status,
         paced_out,
         cursor_applied,
+        trouble,
+        window: match source {
+            Source::Window(handle) => Some(handle),
+            _ => None,
+        },
+        _item: item,
         _pipeline: pipeline,
     })
 }

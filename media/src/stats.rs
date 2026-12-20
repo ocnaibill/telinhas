@@ -19,6 +19,12 @@ pub struct Path {
     pub viewer_ms: f32,
     /// What the congestion controller thinks this path carries.
     pub estimate_kbps: f32,
+    /// Pictures per second the viewer confirmed having decoded: what really
+    /// reaches them. Only the broadcaster knows it.
+    pub confirmed_fps: f32,
+    /// When the viewer last confirmed a picture. Long ago means they see a
+    /// still picture, whatever the connection says.
+    pub confirmed_at: Option<std::time::Instant>,
 }
 
 /// Where one connection to another person stands, in words for the diagnostics.
@@ -51,6 +57,13 @@ pub struct Sending {
     pub copy_ms: f32,
     /// Time inside the encoder per picture.
     pub encode_ms: f32,
+    /// How long ago the capture delivered its newest picture. A still screen
+    /// grows this too; `capture_problem` says when it is not just that.
+    pub capture_age_ms: f32,
+    /// How many times the capture was started again because it stopped.
+    pub capture_restarts: u32,
+    /// What is wrong with the capture, in words for the person broadcasting.
+    pub capture_problem: Option<String>,
 }
 
 /// The sound a viewer receives from one broadcaster.
