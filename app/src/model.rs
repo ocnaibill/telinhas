@@ -452,6 +452,9 @@ pub struct BroadcastDraft {
     pub height: u32,
     pub fps: u32,
     pub mouse: bool,
+    /// Capture by desktop duplication (Windows): for the full-screen games
+    /// whose pointer vanishes on the player's screen during a broadcast.
+    pub compatible_capture: bool,
     pub system_audio: bool,
     pub mic: bool,
     pub excluded_apps: Vec<String>,
@@ -478,6 +481,7 @@ impl BroadcastDraft {
             height: 1080,
             fps: 60,
             mouse: true,
+            compatible_capture: false,
             system_audio: true,
             mic: false,
             excluded_apps: Vec::new(),

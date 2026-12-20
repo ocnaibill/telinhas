@@ -59,6 +59,9 @@ pub struct BroadcastSpec {
     pub cursor: bool,
     /// Leave the system's capture border on.
     pub border: bool,
+    /// Capture by desktop duplication instead of Graphics Capture (Windows),
+    /// for the games whose pointer vanishes on the player's screen otherwise.
+    pub compatible_capture: bool,
 }
 
 impl BroadcastSpec {
@@ -80,6 +83,7 @@ impl BroadcastSpec {
             mic: false,
             cursor: true,
             border: false,
+            compatible_capture: false,
         }
     }
 }
@@ -126,6 +130,8 @@ struct Latest {
     bgra: Vec<u8>,
 }
 
+// One exists per broadcast: the size of its variants does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Frames {
     Synthetic {
         width: u32,
@@ -206,6 +212,11 @@ impl Frames {
             cursor: spec.cursor,
             border: spec.border,
             max_fps: Some(spec.fps),
+            method: if spec.compatible_capture {
+                capture::Method::Duplication
+            } else {
+                capture::Method::GraphicsCapture
+            },
         };
         let window = match source {
             capture::Source::Window(handle) => capture::list_windows()

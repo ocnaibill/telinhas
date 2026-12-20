@@ -65,9 +65,12 @@ use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::core::{IInspectable, Interface};
 
 use crate::{
-    CaptureSupport, Error, FrameRef, Gpu, GpuVendor, Health, Monitor, Options, Pacer, Result,
-    Source, Window,
+    CaptureSupport, Error, FrameRef, Gpu, GpuVendor, Health, Method, Monitor, Options, Pacer,
+    Result, Source, Window,
 };
+
+#[path = "win_dup.rs"]
+mod dup;
 
 impl From<windows::core::Error> for Error {
     fn from(error: windows::core::Error) -> Self {
@@ -464,9 +467,23 @@ struct Trouble {
     last_error: Option<String>,
 }
 
+/// The objects that keep one of the two capture methods running.
+enum Engine {
+    Graphics {
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+        /// Kept so that its `Closed` event keeps arriving.
+        _item: GraphicsCaptureItem,
+        _pipeline: Arc<Mutex<Pipeline>>,
+    },
+    Duplication {
+        /// Stops when dropped.
+        _worker: dup::Worker,
+    },
+}
+
 pub struct Session {
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
+    engine: Engine,
     size: (u32, u32),
     border_status: String,
     max_fps_status: String,
@@ -475,9 +492,6 @@ pub struct Session {
     trouble: Arc<Mutex<Trouble>>,
     /// The captured window, to ask whether it still exists or is minimized.
     window: Option<isize>,
-    /// Kept so that its `Closed` event keeps arriving.
-    _item: GraphicsCaptureItem,
-    _pipeline: Arc<Mutex<Pipeline>>,
 }
 
 impl Session {
@@ -521,8 +535,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if let Engine::Graphics { pool, session, .. } = &self.engine {
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
     }
 }
 
@@ -588,7 +604,41 @@ fn turn_border_off(session: &GraphicsCaptureSession) -> String {
     }
 }
 
+fn window_of(source: Source) -> Option<isize> {
+    match source {
+        Source::Window(handle) => Some(handle),
+        _ => None,
+    }
+}
+
 pub fn start(source: Source, options: Options, on_frame: FrameCallback) -> Result<Session> {
+    if options.method == Method::Duplication {
+        let trouble: Arc<Mutex<Trouble>> = Arc::default();
+        let paced_out = Arc::new(AtomicU64::new(0));
+        let (worker, size) = dup::start(
+            source,
+            options,
+            on_frame,
+            Arc::clone(&trouble),
+            Arc::clone(&paced_out),
+        )?;
+        return Ok(Session {
+            engine: Engine::Duplication { _worker: worker },
+            size,
+            border_status: "no border with desktop duplication".to_owned(),
+            max_fps_status: match options.max_fps {
+                Some(fps) if fps > 0 => {
+                    format!("desktop duplication; picking about {fps} fps in software")
+                }
+                _ => "desktop duplication at the screen's rate".to_owned(),
+            },
+            paced_out,
+            // The pointer is drawn by us, so the setting always holds.
+            cursor_applied: true,
+            trouble,
+            window: window_of(source),
+        });
+    }
     let item = create_item(source)?;
     let size = item.Size()?;
     let (context, device) = create_devices()?;
@@ -676,20 +726,19 @@ pub fn start(source: Source, options: Options, on_frame: FrameCallback) -> Resul
     session.StartCapture()?;
 
     Ok(Session {
-        pool,
-        session,
+        engine: Engine::Graphics {
+            pool,
+            session,
+            _item: item,
+            _pipeline: pipeline,
+        },
         size: (size.Width.max(0) as u32, size.Height.max(0) as u32),
         border_status,
         max_fps_status,
         paced_out,
         cursor_applied,
         trouble,
-        window: match source {
-            Source::Window(handle) => Some(handle),
-            _ => None,
-        },
-        _item: item,
-        _pipeline: pipeline,
+        window: window_of(source),
     })
 }
 

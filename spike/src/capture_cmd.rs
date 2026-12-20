@@ -99,6 +99,7 @@ pub fn run(
             cursor,
             border,
             max_fps,
+            ..Options::default()
         },
         move |frame| {
             let mut acc = handler_acc.lock().unwrap();

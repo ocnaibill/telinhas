@@ -9,6 +9,9 @@ use std::fmt;
 mod pacer;
 pub use pacer::Pacer;
 
+#[cfg(any(windows, test))]
+mod cursor;
+
 pub mod audio;
 
 #[cfg(windows)]
@@ -131,6 +134,19 @@ pub enum Source {
     Portal,
 }
 
+/// How Windows is asked for the picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Method {
+    /// Windows Graphics Capture: a window's own picture, even when covered.
+    /// With some full-screen games it hides the pointer on the player's own
+    /// screen while capturing.
+    #[default]
+    GraphicsCapture,
+    /// DXGI desktop duplication: the monitor as shown, with a window cut out
+    /// of it. Leaves the pointer alone, but shows whatever covers the window.
+    Duplication,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Draw the mouse cursor into the picture.
@@ -141,6 +157,8 @@ pub struct Options {
     /// from a capture running at the monitor's full rate (see [`Pacer`]).
     /// `None` delivers every frame the system produces.
     pub max_fps: Option<u32>,
+    /// Only Windows has more than one.
+    pub method: Method,
 }
 
 impl Default for Options {
@@ -149,6 +167,7 @@ impl Default for Options {
             cursor: true,
             border: true,
             max_fps: None,
+            method: Method::GraphicsCapture,
         }
     }
 }

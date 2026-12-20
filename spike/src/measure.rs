@@ -117,6 +117,7 @@ pub fn run(args: &Args) -> Result<()> {
             cursor: args.cursor,
             border: true,
             max_fps: Some(args.fps),
+            ..Options::default()
         },
         move |frame| {
             let mut latest = handler_latest.lock().unwrap();

@@ -200,6 +200,10 @@ impl TelinhasApp {
                     max_height: Some(height),
                     audio,
                     mic: draft.mic,
+                    // The switch was shown but never passed on: the pointer
+                    // was always asked for.
+                    cursor: draft.mouse,
+                    compatible_capture: draft.compatible_capture,
                     ..BroadcastSpec::new(
                         source,
                         draft.fps,
@@ -411,6 +415,15 @@ impl TelinhasApp {
                     },
                     &mut draft.mouse,
                 );
+                if cfg!(windows) && !sources.portal {
+                    toggle_row(
+                        ui,
+                        theme::icons::MONITOR,
+                        "Captura compatível",
+                        "Use se o mouse sumir no jogo em tela cheia. Mostra o que estiver por cima da janela",
+                        &mut draft.compatible_capture,
+                    );
+                }
                 toggle_row(
                     ui,
                     theme::icons::SPEAKER_HIGH,

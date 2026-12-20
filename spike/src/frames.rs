@@ -63,6 +63,7 @@ impl FrameSource {
                 cursor: spec.cursor,
                 border: spec.border,
                 max_fps: Some(spec.fps),
+                ..CaptureOptions::default()
             },
             move |frame| {
                 // Even sizes only: H.264 needs them.
