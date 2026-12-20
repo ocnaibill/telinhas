@@ -783,14 +783,27 @@ pub(crate) fn spawn_decoder(
         let mut seq = 0u64;
         let mut asked: Option<Instant> = None;
         let (mut window, mut frames, mut bytes) = (Instant::now(), 0u32, 0usize);
-        while let Ok((data, ready_at)) = input.units.recv() {
+        // For the log: how the picture has been arriving, so that a frozen
+        // picture on the viewer's side shows up there too.
+        let mut watch = ReceiveWatch::new(peer);
+        loop {
+            let (data, ready_at) = match input.units.recv_timeout(Duration::from_secs(1)) {
+                Ok(unit) => unit,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    watch.tick();
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             input.backlog.fetch_sub(1, Ordering::Relaxed);
+            watch.unit();
             let started = Instant::now();
             // The first units may fail until a keyframe arrives.
             let yuv = match decoder.decode(&data) {
                 Ok(Some(yuv)) => yuv,
                 Ok(None) => continue,
                 Err(_) => {
+                    watch.failed();
                     // Corrupt or missing references: ask for a fresh start.
                     if asked.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
                         asked = Some(Instant::now());
@@ -810,6 +823,7 @@ pub(crate) fn spawn_decoder(
                 out
             };
             seq += 1;
+            watch.picture();
             publish(Arc::new(Picture {
                 seq,
                 width: width as u32,
@@ -837,8 +851,106 @@ pub(crate) fn spawn_decoder(
                 entry.kbps = bytes as f32 * 8.0 / 1000.0 / elapsed;
                 (window, frames, bytes) = (Instant::now(), 0, 0);
             }
+            let summary = (entry.fps, entry.kbps, entry.decode_ms, backlog);
+            drop(stats);
+            watch.summary(summary);
+            watch.tick();
         }
+        watch.ended();
     })
+}
+
+/// After this long without a new picture, the viewer's log says so.
+const PICTURE_STALE: Duration = Duration::from_secs(3);
+/// How often the viewer's log notes how the picture is arriving.
+const RECEIVE_SUMMARY_EVERY: Duration = Duration::from_secs(60);
+
+/// Notes in the viewer's log when the picture stops and comes back, why (no
+/// data, or data that does not decode), and once a minute how it arrives.
+struct ReceiveWatch {
+    peer: PeerId,
+    last_picture: Option<Instant>,
+    last_unit: Option<Instant>,
+    /// Units that failed to decode since the last picture.
+    failures: u32,
+    /// When the stall now going on was noted.
+    stalled: Option<Instant>,
+    last_summary: Instant,
+}
+
+impl ReceiveWatch {
+    fn new(peer: PeerId) -> Self {
+        Self {
+            peer,
+            last_picture: None,
+            last_unit: None,
+            failures: 0,
+            stalled: None,
+            last_summary: Instant::now(),
+        }
+    }
+
+    fn unit(&mut self) {
+        self.last_unit = Some(Instant::now());
+    }
+
+    fn failed(&mut self) {
+        self.failures += 1;
+    }
+
+    fn picture(&mut self) {
+        self.last_picture = Some(Instant::now());
+        self.failures = 0;
+        if let Some(since) = self.stalled.take() {
+            crate::log::line(&format!(
+                "recebimento {:?}: a imagem voltou depois de {:.0} s",
+                self.peer,
+                since.elapsed().as_secs_f32() + PICTURE_STALE.as_secs_f32()
+            ));
+        }
+    }
+
+    fn summary(&mut self, (fps, kbps, decode_ms, backlog): (f32, f32, f32, usize)) {
+        if self.last_summary.elapsed() >= RECEIVE_SUMMARY_EVERY {
+            self.last_summary = Instant::now();
+            crate::log::line(&format!(
+                "recebimento {:?}: {fps:.0} fps, {kbps:.0} kbps, decodifica {decode_ms:.1} ms, fila {backlog}",
+                self.peer
+            ));
+        }
+    }
+
+    /// Called at least once a second.
+    fn tick(&mut self) {
+        let Some(last) = self.last_picture else {
+            return;
+        };
+        if self.stalled.is_some() || last.elapsed() < PICTURE_STALE {
+            return;
+        }
+        self.stalled = Some(Instant::now());
+        let why = match self.last_unit {
+            Some(unit) if unit.elapsed() < Duration::from_secs(1) && self.failures > 0 => {
+                format!("chegam dados, mas {} não decodificaram", self.failures)
+            }
+            Some(unit) if unit.elapsed() < Duration::from_secs(1) => {
+                "chegam dados, mas nenhuma imagem completa".to_owned()
+            }
+            Some(unit) => format!("não chega nada há {:.0} s", unit.elapsed().as_secs_f32()),
+            None => "não chegou nada".to_owned(),
+        };
+        crate::log::line(&format!(
+            "recebimento {:?}: imagem parada há {} s ({why})",
+            self.peer,
+            PICTURE_STALE.as_secs()
+        ));
+    }
+
+    fn ended(&mut self) {
+        if self.last_picture.is_some() {
+            crate::log::line(&format!("recebimento {:?}: o vídeo terminou", self.peer));
+        }
+    }
 }
 
 #[cfg(test)]

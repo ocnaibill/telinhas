@@ -217,6 +217,12 @@ struct Duplication {
     pointer: Option<CursorShape>,
     pointer_at: (i32, i32),
     pointer_visible: bool,
+    /// The last picture of the screen itself, tightly packed, with its
+    /// width and height: when only the pointer moved, the pointer is drawn on
+    /// this again. The screen Windows hands with such an update was not
+    /// renewed, and with a game in full screen it can be an old or black one,
+    /// which made the broadcast flicker as the mouse moved.
+    screen: (Vec<u8>, u32, u32),
     /// The picture with the pointer drawn in, when it is drawn.
     with_pointer: Vec<u8>,
     pacer: Option<Pacer>,
@@ -241,6 +247,7 @@ impl Duplication {
             pointer: None,
             pointer_at: (0, 0),
             pointer_visible: false,
+            screen: (Vec::new(), 0, 0),
             with_pointer: Vec::new(),
             pacer: None,
             started: Instant::now(),
@@ -282,6 +289,7 @@ impl Duplication {
         }
         self.duplication = Some(unsafe { self.output.DuplicateOutput(&self.device)? });
         self.staging = None;
+        self.screen = (Vec::new(), 0, 0);
         Ok(())
     }
 
@@ -377,44 +385,63 @@ impl Duplication {
         let Some(area) = crop(self.window, self.bounds) else {
             return Ok(());
         };
-        let Some(resource) = resource else {
-            return Ok(());
-        };
-        let texture: ID3D11Texture2D = resource.cast()?;
         let (w, h) = (
             (area.right - area.left) as u32,
             (area.bottom - area.top) as u32,
         );
         let copy_started = Instant::now();
-        let staging = self.staging(w, h)?;
-        let region = D3D11_BOX {
-            left: area.left as u32,
-            top: area.top as u32,
-            front: 0,
-            right: area.right as u32,
-            bottom: area.bottom as u32,
-            back: 1,
-        };
-        unsafe {
-            self.context
-                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, 0, Some(&region));
-        }
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        }
-        let stride = mapped.RowPitch as usize;
-        let bytes =
-            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, stride * h as usize) };
-        let draw_pointer = options.cursor && self.pointer_visible && self.pointer.is_some();
-        let (bgra, stride) = if draw_pointer {
-            // Tightly packed, so the pointer can be drawn on a copy.
-            let row = w as usize * 4;
-            self.with_pointer.clear();
-            for line in bytes.chunks(stride).take(h as usize) {
-                self.with_pointer.extend_from_slice(&line[..row]);
+        let renewed = info.LastPresentTime != 0;
+        if renewed || (self.screen.1, self.screen.2) != (w, h) {
+            // Only a renewed screen is read (or one of a new size, which
+            // has nothing older to stand for it).
+            let Some(resource) = resource else {
+                return Ok(());
+            };
+            let texture: ID3D11Texture2D = resource.cast()?;
+            let staging = self.staging(w, h)?;
+            let region = D3D11_BOX {
+                left: area.left as u32,
+                top: area.top as u32,
+                front: 0,
+                right: area.right as u32,
+                bottom: area.bottom as u32,
+                back: 1,
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &texture,
+                    0,
+                    Some(&region),
+                );
             }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            }
+            let stride = mapped.RowPitch as usize;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(mapped.pData as *const u8, stride * h as usize)
+            };
+            let row = w as usize * 4;
+            let screen = &mut self.screen.0;
+            screen.clear();
+            for line in bytes.chunks(stride).take(h as usize) {
+                screen.extend_from_slice(&line[..row]);
+            }
+            unsafe { self.context.Unmap(&staging, 0) };
+            (self.screen.1, self.screen.2) = (w, h);
+        }
+        let row = w as usize * 4;
+        let draw_pointer = options.cursor && self.pointer_visible && self.pointer.is_some();
+        let bgra: &[u8] = if draw_pointer {
+            self.with_pointer.clear();
+            self.with_pointer.extend_from_slice(&self.screen.0);
             if let Some(shape) = &self.pointer {
                 cursor::draw(
                     &mut self.with_pointer,
@@ -425,20 +452,19 @@ impl Duplication {
                     self.pointer_at.1 - area.top,
                 );
             }
-            (&self.with_pointer[..], row)
+            &self.with_pointer
         } else {
-            (bytes, stride)
+            &self.screen.0
         };
         let copy_micros = copy_started.elapsed().as_micros() as u32;
         on_frame(FrameRef {
             width: w,
             height: h,
-            stride,
+            stride: row,
             bgra,
             system_micros: micros,
             copy_micros,
         });
-        unsafe { self.context.Unmap(&staging, 0) };
         Ok(())
     }
 

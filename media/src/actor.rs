@@ -471,6 +471,9 @@ async fn drive_outgoing(
     let mut disconnected_at: Option<Instant> = None;
     // Confirmations counted over about a second, for `confirmed_fps`.
     let (mut window, mut window_confirmed) = (Instant::now(), 0u32);
+    let connected_at = Instant::now();
+    // When the viewer stopped confirming pictures, once that was noted.
+    let mut unconfirmed_since: Option<Instant> = None;
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
@@ -576,8 +579,32 @@ async fn drive_outgoing(
                 }
             }
         }
+        // The same thing the room shows as "não recebe imagem nova", in the log.
+        let last = path.confirmed_at.unwrap_or(connected_at);
+        match unconfirmed_since {
+            None if last.elapsed() >= UNCONFIRMED_AFTER => {
+                unconfirmed_since = Some(last);
+                crate::log::line(&format!(
+                    "envio {peer:?}: o espectador não confirma imagens há {} s ({} enviadas sem resposta, conexão {:?})",
+                    UNCONFIRMED_AFTER.as_secs(),
+                    sent.len(),
+                    link.state()
+                ));
+            }
+            Some(since) if last.elapsed() < Duration::from_secs(1) => {
+                unconfirmed_since = None;
+                crate::log::line(&format!(
+                    "envio {peer:?}: o espectador voltou a confirmar depois de {:.0} s",
+                    since.elapsed().as_secs_f32()
+                ));
+            }
+            _ => {}
+        }
     }
 }
+
+/// After this long without the viewer confirming a picture, the log says so.
+const UNCONFIRMED_AFTER: Duration = Duration::from_secs(3);
 
 /// Receives from one broadcaster: take its offer, answer, then decode.
 fn start_incoming(shared: &Arc<Shared>, state: &mut State, peer: PeerId, offer: Value) {
