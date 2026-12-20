@@ -17,6 +17,7 @@ use crate::video::VideoGpu;
 pub(crate) const NICKNAME_KEY: &str = "nickname";
 pub(crate) const SERVER_KEY: &str = "server";
 pub(crate) const FILL_KEY: &str = "fill_video";
+pub(crate) const TELEMETRY_KEY: &str = "telemetry";
 
 /// The beta transmits screens and windows with their sound. The microphone and
 /// the webcam are not there yet, so they are not offered. The code stays, ready
@@ -118,6 +119,8 @@ pub struct TelinhasApp {
     /// Fill the tile and cut the edges, instead of keeping the proportions
     /// (DEC-62). A local choice of whoever watches.
     pub(crate) fill_video: bool,
+    /// Send the log to the server (the home screen says so and can turn it off).
+    pub(crate) telemetry: bool,
     pub(crate) wake: Option<egui::Context>,
     /// Looking for (and installing) a newer version, if this build does.
     pub(crate) updater: Option<crate::updater::Updater>,
@@ -156,6 +159,11 @@ impl TelinhasApp {
             .storage
             .and_then(|s| s.get_string(FILL_KEY))
             .is_some_and(|v| v == "true");
+        app.telemetry = cc
+            .storage
+            .and_then(|s| s.get_string(TELEMETRY_KEY))
+            .is_none_or(|v| v != "false")
+            && !std::env::args().any(|a| a == "--no-telemetry");
         app.set_server(&server);
         app
     }
@@ -257,6 +265,7 @@ impl TelinhasApp {
             nat: std::sync::Arc::default(),
             nat_started: false,
             fill_video: false,
+            telemetry: true,
             wake: None,
         }
     }
@@ -360,6 +369,7 @@ impl eframe::App for TelinhasApp {
         self.poll_net();
         self.update_playback();
         self.poll_update(&ctx);
+        crate::telemetry::configure(&self.server, &self.nickname, self.telemetry);
         // The room has moving pictures and live numbers.
         if self.screen == Screen::Room {
             ctx.request_repaint();
@@ -382,6 +392,7 @@ impl eframe::App for TelinhasApp {
         }
         storage.set_string(SERVER_KEY, self.server.clone());
         storage.set_string(FILL_KEY, self.fill_video.to_string());
+        storage.set_string(TELEMETRY_KEY, self.telemetry.to_string());
     }
 }
 

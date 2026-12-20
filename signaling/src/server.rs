@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -19,6 +19,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::hub::{Config, Hub, Out};
 use crate::protocol::{ErrorCode, encode};
+use crate::telemetry::Telemetry;
 
 /// Builds the router: `/ws` for clients and `/healthz` for the tunnel.
 pub fn router(hub: Arc<Hub>) -> Router {
@@ -54,8 +55,37 @@ pub fn router_with_files(
     downloads: Option<PathBuf>,
     site: Option<PathBuf>,
 ) -> Router {
-    let router = router_with_downloads(hub, downloads);
-    match site {
+    router_all(
+        hub,
+        Files {
+            downloads,
+            site,
+            telemetry: None,
+        },
+    )
+}
+
+/// The folders the server reads or writes, each optional.
+#[derive(Debug, Clone, Default)]
+pub struct Files {
+    /// Served at `/dl`.
+    pub downloads: Option<PathBuf>,
+    /// Served at `/`.
+    pub site: Option<PathBuf>,
+    /// Where `/telemetria` keeps the apps' logs.
+    pub telemetry: Option<PathBuf>,
+}
+
+/// The least time between two telemetry batches from one address.
+const TELEMETRY_GAP: Duration = Duration::from_secs(5);
+
+fn router_all(hub: Arc<Hub>, files: Files) -> Router {
+    let config = hub.config().clone();
+    let mut router = router_with_downloads(hub, files.downloads);
+    if let Some(dir) = files.telemetry {
+        router = router.merge(Telemetry::new(dir, config, TELEMETRY_GAP).router());
+    }
+    match files.site {
         Some(dir) => router.fallback_service(ServeDir::new(dir)),
         None => router,
     }
@@ -75,6 +105,19 @@ pub async fn serve_with_downloads(
     serve_with_files(listener, hub, downloads, None).await
 }
 
+/// Like [`serve`], with every folder of [`Files`].
+pub async fn serve_all(
+    listener: tokio::net::TcpListener,
+    hub: Arc<Hub>,
+    files: Files,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        router_all(hub, files).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+}
+
 /// Like [`serve`], with the downloads folder and the site of [`router_with_files`].
 pub async fn serve_with_files(
     listener: tokio::net::TcpListener,
@@ -91,7 +134,7 @@ pub async fn serve_with_files(
 
 /// The client address. `CF-Connecting-IP` counts only when the socket peer is
 /// a trusted proxy, such as the local Cloudflare Tunnel (DEC-48).
-fn client_ip(cfg: &Config, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+pub(crate) fn client_ip(cfg: &Config, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
     if cfg.trusted_proxies.contains(&peer.ip())
         && let Some(ip) = headers
             .get("cf-connecting-ip")

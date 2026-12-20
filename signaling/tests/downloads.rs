@@ -147,3 +147,54 @@ async fn the_site_is_served_at_the_root_without_hiding_the_rest() {
     let (_, reply) = get(addr, "/../secret.txt").await;
     assert!(!reply.contains("not in the folder"));
 }
+
+#[tokio::test]
+async fn telemetry_lands_in_one_file_per_app() {
+    use telinhas_signaling::{Files, serve_all};
+    let dir = folder("telemetry");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_all(
+        listener,
+        Hub::new(Config::default()),
+        Files {
+            telemetry: Some(dir.clone()),
+            ..Files::default()
+        },
+    ));
+    let send = |path: &'static str, body: &'static str| {
+        let url = format!("http://{addr}{path}");
+        tokio::task::spawn_blocking(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+            agent
+                .post(&url)
+                .header("x-telinhas-nome", "Jo%C3%A3o%0Afalso")
+                .header("x-telinhas-versao", "0.1.6")
+                .send(body)
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    assert_eq!(send("/telemetria/NAO-HEX", "x").await.unwrap(), 400);
+    assert_eq!(
+        send("/telemetria/0123456789abcdef", "12:00:00 envio: ok\n")
+            .await
+            .unwrap(),
+        204
+    );
+    // The same address again at once is turned away.
+    assert_eq!(
+        send("/telemetria/0123456789abcdef", "de novo\n")
+            .await
+            .unwrap(),
+        429
+    );
+    let text = std::fs::read_to_string(dir.join("0123456789abcdef.log")).unwrap();
+    assert!(text.contains("· Joãofalso · 0.1.6 ·"), "{text}");
+    assert!(text.ends_with("12:00:00 envio: ok\n"), "{text}");
+    assert!(!text.contains("de novo"));
+}

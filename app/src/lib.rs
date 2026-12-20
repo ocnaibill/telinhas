@@ -13,6 +13,7 @@ pub fn audio_test() -> Result<String, String> {
     playback::Playback::self_test()
 }
 mod screens;
+mod telemetry;
 mod theme;
 mod updater;
 mod video;

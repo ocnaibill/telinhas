@@ -1,4 +1,4 @@
-use telinhas_signaling::{Config, Hub, PROTOCOL_VERSION, parse_ip_list, serve_with_files};
+use telinhas_signaling::{Config, Files, Hub, PROTOCOL_VERSION, parse_ip_list, serve_all};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
@@ -17,6 +17,8 @@ async fn main() -> std::io::Result<()> {
     let downloads = std::env::var_os("TELINHAS_DOWNLOADS_DIR").map(std::path::PathBuf::from);
     // The landing page, served at `/`.
     let site = std::env::var_os("TELINHAS_SITE_DIR").map(std::path::PathBuf::from);
+    // Where the apps' logs are kept (`/telemetria`). The folder must exist.
+    let telemetry = std::env::var_os("TELINHAS_TELEMETRY_DIR").map(std::path::PathBuf::from);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!(
         "telinhas-signaling (protocol v{PROTOCOL_VERSION}) listening on {}",
@@ -31,6 +33,10 @@ async fn main() -> std::io::Result<()> {
         Some(dir) => println!("site served at / from {}", dir.display()),
         None => println!("site: off (set TELINHAS_SITE_DIR to serve /)"),
     }
+    match &telemetry {
+        Some(dir) => println!("telemetry kept in {}", dir.display()),
+        None => println!("telemetry: off (set TELINHAS_TELEMETRY_DIR to accept the apps' logs)"),
+    }
     let hub = Hub::new(config);
     // A relay for the people whose network blocks direct connections: the key
     // is read from the environment and never printed.
@@ -44,5 +50,14 @@ async fn main() -> std::io::Result<()> {
         }
         _ => println!("relay: off (set TELINHAS_TURN_KEY_ID and TELINHAS_TURN_TOKEN)"),
     }
-    serve_with_files(listener, hub, downloads, site).await
+    serve_all(
+        listener,
+        hub,
+        Files {
+            downloads,
+            site,
+            telemetry,
+        },
+    )
+    .await
 }

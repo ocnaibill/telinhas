@@ -9,10 +9,12 @@ pub mod hub;
 pub mod limiter;
 pub mod relay;
 pub mod server;
+pub mod telemetry;
 
 pub use hub::{Config, Hub, parse_ip_list};
 pub use protocol::PROTOCOL_VERSION;
 pub use server::{
-    router, router_with_downloads, router_with_files, serve, serve_with_downloads, serve_with_files,
+    Files, router, router_with_downloads, router_with_files, serve, serve_all,
+    serve_with_downloads, serve_with_files,
 };
 pub use telinhas_protocol as protocol;

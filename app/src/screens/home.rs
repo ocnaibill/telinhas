@@ -75,6 +75,20 @@ impl TelinhasApp {
                 if crate::app::BAKED_SERVER.is_none_or(|s| s.trim().is_empty()) {
                     self.server_row(ui);
                 }
+                if self.net.is_some() {
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut self.telemetry,
+                        RichText::new(
+                            "Enviar o registro de diagnóstico (telinhas.log) ao servidor, para achar problemas sem precisar copiá-lo",
+                        )
+                        .small()
+                        .color(theme::TEXT_FAINT),
+                    )
+                    .on_hover_text(
+                        "Vai o que o app anota: conexões (com endereços IP), quedas, travadas, o que é capturado e o programa em primeiro plano. Nada de imagem nem de som.",
+                    );
+                }
             });
         });
         self.link_overlay(&ui.ctx().clone());
