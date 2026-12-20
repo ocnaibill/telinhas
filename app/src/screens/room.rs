@@ -724,7 +724,9 @@ impl TelinhasApp {
         );
         let inner = if immersive { rect } else { rect.shrink(3.0) };
         let frame = match &self.media {
-            // What others send comes from the network; my own is not echoed back.
+            // What others send comes from the network. My own is not echoed
+            // back: it is a small preview of what goes to the encoder.
+            Some(media) if is_mine => media.preview(),
             Some(media) => stream.owner_id.and_then(|id| media.latest(id)),
             None => self.mock.get(index).map(|source| source.frame()),
         };
@@ -782,6 +784,31 @@ impl TelinhasApp {
             Color32::WHITE,
         );
         cursor.x = r.max.x + 6.0;
+        // My own tile shows the preview: say so, and say when it stands still.
+        if is_mine && let Some(media) = &self.media {
+            let age = media
+                .stats()
+                .sending
+                .map_or(0.0, |s| s.capture_age_ms / 1000.0);
+            let (text, fill, color) = if age >= 3.0 {
+                (
+                    format!(
+                        "{}  PRÉVIA · imagem parada há {age:.0} s",
+                        theme::icons::WARNING
+                    ),
+                    theme::AMBER_DIM,
+                    theme::AMBER,
+                )
+            } else {
+                (
+                    "PRÉVIA · o que os outros veem".to_owned(),
+                    Color32::from_black_alpha(160),
+                    Color32::WHITE,
+                )
+            };
+            let r = pill_at(&painter, cursor, &text, fill, color);
+            cursor.x = r.max.x + 6.0;
+        }
         if !stream.hardware && large {
             pill_at(
                 &painter,

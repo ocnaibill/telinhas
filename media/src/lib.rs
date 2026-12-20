@@ -160,6 +160,12 @@ impl Media {
     }
 
     /// The newest decoded picture of what `peer` is broadcasting.
+    /// A small copy of my own broadcast, as it goes to the encoder. `None`
+    /// when not broadcasting.
+    pub fn preview(&self) -> Option<Arc<Picture>> {
+        self.stats.lock().ok()?.sending.as_ref()?.preview.clone()
+    }
+
     pub fn latest(&self, peer: PeerId) -> Option<Arc<Picture>> {
         self.latest.lock().ok()?.get(&peer).cloned()
     }

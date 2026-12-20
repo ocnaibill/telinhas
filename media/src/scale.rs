@@ -2,6 +2,8 @@
 //! screen it comes from. Never the other way: the limit of a broadcast is what
 //! its broadcaster chose.
 
+use crate::picture::Picture;
+
 /// Averages `src` (`sw` x `sh`) down into `dst` (`dw` x `dh`), as tightly
 /// packed BGRA. Every source pixel falls into exactly one destination pixel,
 /// so it costs one pass over the source.
@@ -57,9 +59,85 @@ pub(crate) fn target_size(width: u32, height: u32, max_height: Option<u32>) -> (
     }
 }
 
+/// A small I420 copy of a BGRA picture, at most `max_height` lines, for the
+/// broadcaster to see what goes out. It picks the nearest pixel instead of
+/// averaging: it runs over the small picture only, so it costs little even
+/// for a 4K source, and a preview does not need to be smooth.
+pub(crate) fn preview_i420(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_height: u32,
+    seq: u64,
+) -> Option<Picture> {
+    if width < 2 || height < 2 || bgra.len() < width as usize * height as usize * 4 {
+        return None;
+    }
+    let (w, h) = target_size(width, height, Some(max_height));
+    let (w, h, sw, sh) = (w as usize, h as usize, width as usize, height as usize);
+    let at = |x: usize, y: usize| {
+        let i = ((y * sh / h) * sw + x * sw / w) * 4;
+        // BGRA in, BT.601 limited range out: what the viewer's shader expects.
+        let (b, g, r) = (
+            i32::from(bgra[i]),
+            i32::from(bgra[i + 1]),
+            i32::from(bgra[i + 2]),
+        );
+        (r, g, b)
+    };
+    let mut y_plane = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = at(x, y);
+            y_plane.push((16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8);
+        }
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    let (mut u_plane, mut v_plane) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
+    for y in 0..ch {
+        for x in 0..cw {
+            let (r, g, b) = at(x * 2, y * 2);
+            u_plane.push((128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)) as u8);
+            v_plane.push((128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8);
+        }
+    }
+    Some(Picture {
+        seq,
+        width: w as u32,
+        height: h as u32,
+        y: y_plane,
+        u: u_plane,
+        v: v_plane,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_is_small_and_keeps_the_colors() {
+        // 1920x1080 of pure red, as BGRA.
+        let src = [0u8, 0, 255, 255].repeat(1920 * 1080);
+        let p = preview_i420(&src, 1920, 1080, 360, 7).unwrap();
+        assert_eq!((p.width, p.height, p.seq), (640, 360, 7));
+        assert_eq!(p.y.len(), 640 * 360);
+        assert_eq!(p.u.len(), 320 * 180);
+        assert_eq!(p.v.len(), 320 * 180);
+        // BT.601 limited range red: Y 82, U 90, V 240.
+        assert!(p.y.iter().all(|&v| v == 82));
+        assert!(p.u.iter().all(|&v| v == 90));
+        assert!(p.v.iter().all(|&v| v == 240));
+    }
+
+    #[test]
+    fn a_small_picture_is_not_enlarged_and_a_short_buffer_is_refused() {
+        let src = [255u8; 4].repeat(320 * 180);
+        let p = preview_i420(&src, 320, 180, 360, 0).unwrap();
+        assert_eq!((p.width, p.height), (320, 180));
+        assert!(p.y.iter().all(|&v| v == 235));
+        assert!(preview_i420(&src[..100], 320, 180, 360, 0).is_none());
+    }
 
     #[test]
     fn a_flat_picture_stays_flat() {

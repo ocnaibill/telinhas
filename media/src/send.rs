@@ -17,7 +17,13 @@ use tokio::sync::broadcast;
 
 use crate::Event;
 use crate::link::BWE_INITIAL;
-use crate::scale::{downscale, target_size};
+use crate::scale::{downscale, preview_i420, target_size};
+
+/// The preview is renewed this often: enough to see that it moves, cheap
+/// enough not to be noticed.
+const PREVIEW_EVERY: Duration = Duration::from_millis(100);
+/// Lines of the preview: it is shown in a tile, not full screen.
+const PREVIEW_HEIGHT: u32 = 360;
 use crate::stamp;
 use crate::stats::{Sending, Stats, smooth};
 
@@ -420,6 +426,7 @@ fn run(
     let (mut window, mut window_frames, mut window_bytes) = (Instant::now(), 0u32, 0usize);
     let mut window_delivered = 0u64;
     let mut watchdog = Watchdog::new(frames.delivered());
+    let mut preview_at: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         watchdog.check(&mut frames);
         let wanted = pick(headroom);
@@ -453,6 +460,14 @@ fn run(
             &scaled
         };
         let copy_ms = captured_at.elapsed().as_secs_f32() * 1000.0;
+        // Made from what the encoder gets, after any shrinking, so it shows
+        // the framing and size the others receive.
+        let preview = if preview_at.is_none_or(|at| at.elapsed() >= PREVIEW_EVERY) {
+            preview_at = Some(Instant::now());
+            preview_i420(pixels, w, h, PREVIEW_HEIGHT, tick).map(Arc::new)
+        } else {
+            None
+        };
         if (w, h) != (width, height) {
             // The source changed size (a window was resized): open the
             // encoder again at the new size. It starts with a keyframe.
@@ -513,6 +528,9 @@ fn run(
             sending.capture_age_ms = watchdog.age().as_secs_f32() * 1000.0;
             sending.capture_restarts = watchdog.restarts;
             sending.capture_problem.clone_from(&watchdog.problem);
+            if preview.is_some() {
+                sending.preview = preview;
+            }
             if elapsed >= 1.0 {
                 let delivered = frames.delivered();
                 sending.capture_fps = (delivered - window_delivered) as f32 / elapsed;

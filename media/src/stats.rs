@@ -1,8 +1,11 @@
 //! What the media layer measures, for the interface to show.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use telinhas_protocol::PeerId;
+
+use crate::picture::Picture;
 
 /// Where the time goes between the broadcaster's screen and a viewer's, in
 /// milliseconds. Measured by the broadcaster from the viewer's confirmations,
@@ -64,6 +67,9 @@ pub struct Sending {
     pub capture_restarts: u32,
     /// What is wrong with the capture, in words for the person broadcasting.
     pub capture_problem: Option<String>,
+    /// A small copy of the picture going to the encoder, a few times a
+    /// second, so the broadcaster sees what the others see.
+    pub preview: Option<Arc<Picture>>,
 }
 
 /// The sound a viewer receives from one broadcaster.
