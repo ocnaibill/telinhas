@@ -29,6 +29,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libpipewire-0.3-dev libclang-dev libasound2-dev libxkbcommon-dev
+      # On Windows the app always builds the hardware encoder, which links the
+      # FFmpeg shared build (as scripts/build-release.ps1 does) and needs
+      # libclang for its bindings. The tests load the DLLs, so bin goes on PATH.
+      - name: FFmpeg and libclang (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          "FFMPEG_DIR=$dir" >> $env:GITHUB_ENV
+          "$dir\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
