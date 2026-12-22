@@ -1,7 +1,10 @@
 //! Modals and pop-ups: broadcast setup (DEC-36), nickname change, join
 //! requests (RF-19) and short notices.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How often the screens and windows are asked again while the setup is open.
+const SOURCES_EVERY: Duration = Duration::from_secs(2);
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2,
@@ -44,6 +47,16 @@ impl TelinhasApp {
                 }
             }
             Modal::Broadcast(draft) => {
+                // A game started after the app (or a window closed) shows up
+                // in the list while the setup is open.
+                if self.sources_at.elapsed() >= SOURCES_EVERY {
+                    self.sources_at = Instant::now();
+                    let before = self.sources.clone();
+                    self.sources.refresh();
+                    if draft.follow(&before, &self.sources) {
+                        draft.clamp(&self.sources);
+                    }
+                }
                 let viewers = self
                     .room
                     .as_ref()

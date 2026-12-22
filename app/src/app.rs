@@ -84,6 +84,8 @@ pub struct TelinhasApp {
     pub(crate) home: HomeState,
     pub(crate) room: Option<Room>,
     pub(crate) sources: Sources,
+    /// When `sources` was last asked of the system.
+    pub(crate) sources_at: Instant,
     pub(crate) modal: Modal,
     pub(crate) sim: Sim,
     /// Test pictures for the room's streams, while in a room.
@@ -242,6 +244,7 @@ impl TelinhasApp {
             },
             room: None,
             sources,
+            sources_at: Instant::now(),
             modal: Modal::None,
             sim: Sim::default(),
             mock: Vec::new(),
@@ -324,7 +327,8 @@ impl TelinhasApp {
             self.show_toast(BROADCAST_UNAVAILABLE);
             return;
         }
-        self.sources.refresh_audio_apps();
+        self.sources.refresh();
+        self.sources_at = Instant::now();
         let mut draft = BroadcastDraft::new();
         draft.clamp(&self.sources);
         self.modal = Modal::Broadcast(Box::new(draft));

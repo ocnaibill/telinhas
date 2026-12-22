@@ -392,12 +392,20 @@ impl Sources {
         }
     }
 
-    /// Programs that make sound change while the app runs: look again when
-    /// the broadcast setup opens.
-    pub fn refresh_audio_apps(&mut self) {
-        if !self.is_demo {
-            self.audio_apps = audio_app_names(&self.windows);
+    /// Windows open and close, and programs start and stop making sound,
+    /// while the app runs: asks the system again. Test data and the portal
+    /// (which has no lists) stay as they are.
+    pub fn refresh(&mut self) {
+        if self.is_demo || self.portal || self.capture_unavailable {
+            return;
         }
+        if let (Ok(monitors), Ok(windows)) = (capture::list_monitors(), capture::list_windows())
+            && !monitors.is_empty()
+        {
+            self.monitors = monitors;
+            self.windows = windows;
+        }
+        self.audio_apps = audio_app_names(&self.windows);
     }
 
     pub fn demo() -> Self {
@@ -559,6 +567,38 @@ impl BroadcastDraft {
     }
 
     /// Keeps the choices valid after the source changes.
+    /// After the lists were asked again (`before` → `after`), points the
+    /// choice at the same screen or window, which may have moved in the list.
+    /// True when the chosen source is not the same any more (it closed, or its
+    /// size changed), so the options that depend on it must be checked again.
+    pub fn follow(&mut self, before: &Sources, after: &Sources) -> bool {
+        match self.tab {
+            SourceTab::Screens => {
+                let old = before.monitors.get(self.monitor);
+                let found =
+                    old.and_then(|old| after.monitors.iter().position(|m| m.device == old.device));
+                if let Some(index) = found {
+                    self.monitor = index;
+                }
+                let new = after.monitors.get(self.monitor);
+                found.is_none()
+                    || old.map(|m| (m.width, m.height)) != new.map(|m| (m.width, m.height))
+            }
+            SourceTab::Windows => {
+                let old = before.windows.get(self.window);
+                let found =
+                    old.and_then(|old| after.windows.iter().position(|w| w.handle == old.handle));
+                match found {
+                    Some(index) => self.window = index,
+                    None => self.window = self.window.min(after.windows.len().saturating_sub(1)),
+                }
+                let new = after.windows.get(self.window);
+                found.is_none()
+                    || old.map(|w| (w.width, w.height)) != new.map(|w| (w.width, w.height))
+            }
+        }
+    }
+
     pub fn clamp(&mut self, sources: &Sources) {
         let heights = self.height_options(sources);
         if !heights.contains(&self.height) {
@@ -603,6 +643,29 @@ pub fn stream_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_choice_follows_its_window_when_the_list_changes() {
+        let before = Sources::demo();
+        let mut draft = BroadcastDraft::new();
+        draft.tab = SourceTab::Windows;
+        draft.window = 1;
+        let chosen = before.windows[1].handle;
+        // A new window opens at the top of the list.
+        let mut after = before.clone();
+        let mut opened = after.windows[0].clone();
+        opened.handle = 999_999;
+        opened.title = "Jogo novo".to_owned();
+        after.windows.insert(0, opened);
+        assert!(!draft.follow(&before, &after), "same window, same size");
+        assert_eq!(after.windows[draft.window].handle, chosen);
+        // The chosen window closes.
+        let mut closed = after.clone();
+        closed.windows.retain(|w| w.handle != chosen);
+        let again = after.clone();
+        assert!(draft.follow(&again, &closed));
+        assert!(draft.window < closed.windows.len());
+    }
 
     #[test]
     fn preview_codes_use_the_alphabet() {
